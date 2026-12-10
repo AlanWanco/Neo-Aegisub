@@ -161,7 +161,10 @@ if (!$libmpvReady) {
         if ($archiveSha -ne $LibmpvPin.Sha256) {
             throw "libmpv archive SHA256 is $archiveSha, expected $($LibmpvPin.Sha256)"
         }
-        Expand-Archive -LiteralPath $LibmpvArchive -DestinationPath $LibmpvStage -Force
+        7z x $LibmpvArchive "-o$LibmpvStage" -y | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to extract libmpv (7z exited with code $LASTEXITCODE)"
+        }
         $stagedDll = Join-Path $LibmpvStage 'libmpv-2.dll'
         $libmpvMachine = Get-PeMachine $stagedDll
         if ($libmpvMachine -ne $LibmpvPin.Machine) {
