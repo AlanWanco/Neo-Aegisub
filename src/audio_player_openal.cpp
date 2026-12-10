@@ -138,6 +138,7 @@ OpenALPlayer::OpenALPlayer(agi::AudioProvider *provider)
 OpenALPlayer::~OpenALPlayer()
 {
 	Stop();
+	TeardownContext();
 	alcCloseDevice(device);
 }
 
@@ -167,7 +168,10 @@ void OpenALPlayer::InitContext()
 	}
 	catch (...)
 	{
-		alcDestroyContext(context);
+		if (context) {
+			alcMakeContextCurrent(nullptr);
+			alcDestroyContext(context);
+		}
 		context = nullptr;
 		throw;
 	}
@@ -186,14 +190,9 @@ void OpenALPlayer::TeardownContext()
 
 void OpenALPlayer::Play(int64_t start, int64_t count)
 {
+	Stop();
 	InitContext();
 	alcMakeContextCurrent(context);
-	if (playing) {
-		// Quick reset
-		playing = false;
-		alSourceStop(source);
-		alSourcei(source, AL_BUFFER, 0);
-	}
 
 	// Set params
 	start_frame = start;
@@ -215,7 +214,6 @@ void OpenALPlayer::Play(int64_t start, int64_t count)
 
 void OpenALPlayer::Stop()
 {
-	TeardownContext();
 	if (!playing) return;
 
 	// Reset data
@@ -234,7 +232,6 @@ void OpenALPlayer::Stop()
 
 void OpenALPlayer::FillBuffers(ALsizei count)
 {
-	InitContext();
 	// Do the actual filling/queueing
 	for (count = mid(1, count, buffers_free); count > 0; --count) {
 		ALsizei fill_len = mid<ALsizei>(0, decode_buffer.size() / bpf, end_frame - cur_frame);
@@ -257,9 +254,8 @@ void OpenALPlayer::FillBuffers(ALsizei count)
 
 void OpenALPlayer::Notify()
 {
-	InitContext();
 	alcMakeContextCurrent(context);
-	ALsizei newplayed;
+	ALsizei newplayed = 0;
 	alGetSourcei(source, AL_BUFFERS_PROCESSED, &newplayed);
 
 	LOG_D("player/audio/openal") << "buffers_played=" << buffers_played << " newplayed=" << newplayed;
@@ -295,16 +291,14 @@ void OpenALPlayer::SetEndPosition(int64_t pos)
 
 int64_t OpenALPlayer::GetCurrentPosition()
 {
-    if (!playing) return 0;
+	if (!playing) return 0;
+	alcMakeContextCurrent(context);
 
-    // AL_SAMPLE_OFFSET is relative to the beginning of all queued buffers, including
-    // buffers already processed but not yet unqueued (OpenAL 1.1 spec). buffers_played
-    // counts buffers unqueued since Play(), so the queue head is at
-    // start_frame + buffers_played * frames_per_buffer.
-    ALint offset;
-    alGetSourcei(source, AL_SAMPLE_OFFSET, &offset);
-    const int64_t frames_per_buffer = static_cast<int64_t>(decode_buffer.size()) / bpf;
-    return start_frame + static_cast<int64_t>(buffers_played) * frames_per_buffer + offset;
+	// AL_SAMPLE_OFFSET is relative to the start of the current queue.
+	ALint offset = 0;
+	alGetSourcei(source, AL_SAMPLE_OFFSET, &offset);
+	const int64_t frames_per_buffer = static_cast<int64_t>(decode_buffer.size()) / bpf;
+	return start_frame + static_cast<int64_t>(buffers_played) * frames_per_buffer + offset;
 }
 }
 

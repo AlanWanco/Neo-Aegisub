@@ -69,6 +69,15 @@ struct grid_line_next_create final : public Command {
 			tc->Commit();
 
 		AssDialogue *cur = c->selectionController->GetActiveLine();
+		if (!cur) {
+			auto newline = new AssDialogue;
+			newline->Start = 0;
+			newline->End = OPT_GET("Timing/Default Duration")->GetInt();
+			c->ass->Events.push_back(*newline);
+			c->ass->Commit(_("line insertion"), AssFile::COMMIT_DIAG_ADDREM);
+			c->selectionController->SetSelectionAndActive({newline}, newline);
+			return;
+		}
 		c->selectionController->NextLine();
 		if (cur == c->selectionController->GetActiveLine()) {
 			auto newline = new AssDialogue;

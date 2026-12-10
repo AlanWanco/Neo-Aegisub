@@ -17,7 +17,10 @@ use automation_panel::{AutomationPanel, AutomationState};
 mod colour_picker;
 mod command_catalog;
 
-use audio_panel::{AudioCursor, AudioImage, AudioPanel, AudioState, TILE_INFLIGHT_LIMIT};
+use audio_panel::{
+    AudioCursor, AudioDragDown, AudioImage, AudioPanel, AudioState, OptimisticDrag,
+    TILE_INFLIGHT_LIMIT,
+};
 mod document_panels;
 mod hotkey_panel;
 mod paste_panel;
@@ -71,9 +74,10 @@ use std::{
     net::SocketAddr,
     ops::Range,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -398,6 +402,22 @@ impl Appearance {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StateSignature {
+    video: bool,
+    video_epoch: u64,
+    timecodes: bool,
+    audio_epoch: u64,
+    audio_render_revision: u64,
+    revision: u64,
+    details_revision: u64,
+    selection_revision: u64,
+    option_revision: u64,
+    events_revision: u64,
+    modified: bool,
+    dark: bool,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct PlaybackSnapshot {
     #[serde(default)]
@@ -409,11 +429,87 @@ struct PlaybackSnapshot {
     #[serde(default)]
     video_epoch: u64,
     #[serde(default)]
+    timecodes: bool,
+    #[serde(default)]
     video_time: i64,
     #[serde(default)]
     audio_playing: bool,
     #[serde(default)]
     audio_position: i64,
+    #[serde(default)]
+    audio_epoch: u64,
+    #[serde(default)]
+    audio_render_revision: u64,
+    #[serde(default)]
+    audio_start: i64,
+    #[serde(default)]
+    audio_end: i64,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    details_revision: u64,
+    #[serde(default)]
+    selection_revision: u64,
+    #[serde(default)]
+    option_revision: u64,
+    #[serde(default)]
+    events_revision: u64,
+    #[serde(default)]
+    pending_events: bool,
+    #[serde(default)]
+    modified: bool,
+    #[serde(default = "default_true")]
+    dark: bool,
+}
+
+impl PlaybackSnapshot {
+    fn state_signature(&self) -> StateSignature {
+        StateSignature {
+            video: self.video,
+            video_epoch: self.video_epoch,
+            timecodes: self.timecodes,
+            audio_epoch: self.audio_epoch,
+            audio_render_revision: self.audio_render_revision,
+            revision: self.revision,
+            details_revision: self.details_revision,
+            selection_revision: self.selection_revision,
+            option_revision: self.option_revision,
+            events_revision: self.events_revision,
+            modified: self.modified,
+            dark: self.dark,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct PollWake {
+    state: Arc<Mutex<(bool, Option<Waker>)>>,
+}
+
+impl PollWake {
+    fn wake(&self) {
+        let waker = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = true;
+            guard.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn wait(&self) -> impl Future<Output = ()> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 {
+                guard.0 = false;
+                Poll::Ready(())
+            } else {
+                guard.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    }
 }
 
 /// Progress of a long host task (indexing, exporting, ...). The host used to
@@ -619,6 +715,12 @@ struct Snapshot {
     #[serde(default)]
     details_revision: u64,
     #[serde(default)]
+    selection_revision: u64,
+    #[serde(default)]
+    option_revision: u64,
+    #[serde(default)]
+    events_revision: u64,
+    #[serde(default)]
     video: bool,
     #[serde(default)]
     video_path: String,
@@ -675,6 +777,25 @@ struct Snapshot {
     /// The dialog the host is waiting on; repeated in every snapshot until answered.
     #[serde(default)]
     script_dialog: Option<ScriptDialogRequest>,
+}
+
+impl Snapshot {
+    fn state_signature(&self) -> StateSignature {
+        StateSignature {
+            video: self.video,
+            video_epoch: self.video_epoch,
+            timecodes: self.timecodes,
+            audio_epoch: self.audio.epoch,
+            audio_render_revision: self.audio.render_revision,
+            revision: self.revision,
+            details_revision: self.details_revision,
+            selection_revision: self.selection_revision,
+            option_revision: self.option_revision,
+            events_revision: self.events_revision,
+            modified: self.modified,
+            dark: self.dark,
+        }
+    }
 }
 
 /// Status bar hints per hotkey context: (context, label, [(command, text)]).
@@ -1076,10 +1197,13 @@ struct VideoFrameHead {
     unchanged: bool,
 }
 
+const BRIDGE_POOL_LIMIT: usize = 6;
+
 #[derive(Clone)]
 struct Bridge {
     endpoint: String,
     token: String,
+    pool: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 const MAX_AUDIO_HEADER_BYTES: usize = 64 * 1024;
@@ -1087,58 +1211,109 @@ const MAX_AUDIO_HEADER_BYTES: usize = 64 * 1024;
 const MAX_VIDEO_FRAME_BYTES: usize = 8192 * 8192 * 4;
 
 impl Bridge {
-    /// Opens a connection and sends one authenticated request line.
-    async fn send(&self, body: Value) -> Result<TcpStream> {
+    fn new(endpoint: String, token: String) -> Self {
+        Self {
+            endpoint,
+            token,
+            pool: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Borrows a persistent TCP connection from the pool or opens a new one
+    /// with `TCP_NODELAY` enabled so small interactive requests never wait on
+    /// Nagle / delayed ACK.
+    async fn checkout(&self) -> Result<(TcpStream, bool)> {
+        if let Some(stream) = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        {
+            return Ok((stream, true));
+        }
         let address: SocketAddr = self
             .endpoint
             .parse()
             .context("invalid local bridge endpoint")?;
-        let mut stream = TcpStream::connect(address)
+        let stream = TcpStream::connect(address)
             .await
             .context("Neo Aegisub bridge is unavailable")?;
-        let mut request = body;
-        request["token"] = Value::String(self.token.clone());
-        let mut bytes = serde_json::to_vec(&request)?;
+        let _ = stream.set_nodelay(true);
+        Ok((stream, false))
+    }
+
+    fn checkin(&self, stream: TcpStream) {
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < BRIDGE_POOL_LIMIT {
+            pool.push(stream);
+        }
+    }
+
+    fn encode_request(&self, mut body: Value) -> Result<Vec<u8>> {
+        body["token"] = Value::String(self.token.clone());
+        body["keep_alive"] = Value::Bool(true);
+        let mut bytes = serde_json::to_vec(&body)?;
         bytes.push(b'\n');
-        stream
-            .write_all(&bytes)
-            .await
-            .context("could not write to Neo Aegisub bridge")?;
-        Ok(stream)
+        Ok(bytes)
     }
 
     async fn call(&self, body: Value) -> Result<Value> {
-        let mut stream = self.send(body).await?;
-        // The host answers with one newline-terminated JSON line and closes the
-        // socket afterwards. Reading to EOF makes every request wait for the
-        // close handshake as well, which costs milliseconds per playback frame.
-        let mut response = Vec::new();
-        let mut chunk = [0u8; 65536];
-        loop {
-            let read = stream
-                .read(&mut chunk)
-                .await
-                .context("could not read Neo Aegisub bridge response")?;
-            if read == 0 {
-                break;
+        let bytes = self.encode_request(body)?;
+        for attempt in 0..2 {
+            let (mut stream, reused) = self.checkout().await?;
+            if let Err(error) = stream.write_all(&bytes).await {
+                if reused && attempt == 0 {
+                    continue;
+                }
+                return Err(error).context("could not write to Neo Aegisub bridge");
             }
-            response.extend_from_slice(&chunk[..read]);
-            if response.last() == Some(&b'\n') {
-                break;
+            let mut response = Vec::new();
+            let mut chunk = [0u8; 65536];
+            let mut read_error = None;
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        response.extend_from_slice(&chunk[..read]);
+                        if response.last() == Some(&b'\n') {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        read_error = Some(error);
+                        break;
+                    }
+                }
             }
+            if let Some(error) = read_error {
+                if reused && attempt == 0 && response.is_empty() {
+                    continue;
+                }
+                return Err(error).context("could not read Neo Aegisub bridge response");
+            }
+            if response.is_empty() && reused && attempt == 0 {
+                continue;
+            }
+            let clean_eof_free = response.ends_with(b"\n")
+                && response.iter().position(|&b| b == b'\n') == Some(response.len() - 1);
+            let value: Value =
+                serde_json::from_slice(&response).context("invalid Neo Aegisub bridge response")?;
+            let ok = value.get("ok").and_then(Value::as_bool) != Some(false);
+            if clean_eof_free && ok {
+                self.checkin(stream);
+            }
+            if !ok {
+                return Err(anyhow!(
+                    value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Neo Aegisub command failed")
+                        .to_owned()
+                ));
+            }
+            return Ok(value);
         }
-        let value: Value =
-            serde_json::from_slice(&response).context("invalid Neo Aegisub bridge response")?;
-        if value.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err(anyhow!(
-                value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Neo Aegisub command failed")
-                    .to_owned()
-            ));
-        }
-        Ok(value)
+        Err(anyhow!("Neo Aegisub bridge closed unexpectedly"))
     }
 
     /// Sends a request answered by one JSON header line followed by exactly
@@ -1146,64 +1321,88 @@ impl Bridge {
     /// body by its declared length, since the pixels may contain newline bytes.
     /// An `ok:false` reply carries no body.
     async fn raw_call(&self, body: Value, max_body: usize) -> Result<(Value, Vec<u8>)> {
-        let mut stream = self.send(body).await?;
-        let mut received = Vec::new();
-        let mut chunk = [0u8; 65536];
-        let header_end = loop {
-            if let Some(position) = received.iter().position(|byte| *byte == b'\n') {
-                break position;
+        let bytes = self.encode_request(body)?;
+        for attempt in 0..2 {
+            let (mut stream, reused) = self.checkout().await?;
+            if let Err(error) = stream.write_all(&bytes).await {
+                if reused && attempt == 0 {
+                    continue;
+                }
+                return Err(error).context("could not write to Neo Aegisub bridge");
             }
-            if received.len() > MAX_AUDIO_HEADER_BYTES {
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 65536];
+            let mut retry = false;
+            let header_end = loop {
+                if let Some(position) = received.iter().position(|byte| *byte == b'\n') {
+                    break position;
+                }
+                if received.len() > MAX_AUDIO_HEADER_BYTES {
+                    return Err(anyhow!(
+                        "bridge reply header exceeds {MAX_AUDIO_HEADER_BYTES} bytes"
+                    ));
+                }
+                match stream.read(&mut chunk).await {
+                    Ok(0) => {
+                        if reused && attempt == 0 && received.is_empty() {
+                            retry = true;
+                            break 0;
+                        }
+                        return Err(anyhow!(
+                            "Neo Aegisub bridge closed before the reply header ended"
+                        ));
+                    }
+                    Ok(read) => received.extend_from_slice(&chunk[..read]),
+                    Err(error) => {
+                        if reused && attempt == 0 && received.is_empty() {
+                            retry = true;
+                            break 0;
+                        }
+                        return Err(error).context("could not read Neo Aegisub bridge response");
+                    }
+                }
+            };
+            if retry {
+                continue;
+            }
+            let header: Value = serde_json::from_slice(&received[..header_end])
+                .context("invalid Neo Aegisub bridge response")?;
+            if header.get("ok").and_then(Value::as_bool) == Some(false) {
                 return Err(anyhow!(
-                    "bridge reply header exceeds {MAX_AUDIO_HEADER_BYTES} bytes"
+                    header
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Neo Aegisub command failed")
+                        .to_owned()
                 ));
             }
-            let read = stream
-                .read(&mut chunk)
+            let length = header
+                .get("byte_length")
+                .and_then(Value::as_u64)
+                .context("bridge reply has no byte_length")? as usize;
+            if length > max_body {
+                return Err(anyhow!(
+                    "bridge reply body of {length} bytes exceeds {max_body}"
+                ));
+            }
+            // Bytes that arrived with the header are the start of the body.
+            let mut body = received.split_off(header_end + 1);
+            if body.len() > length {
+                return Err(anyhow!(
+                    "bridge sent {} bytes after its header, expected {length}",
+                    body.len()
+                ));
+            }
+            let have = body.len();
+            body.resize(length, 0);
+            stream
+                .read_exact(&mut body[have..])
                 .await
-                .context("could not read Neo Aegisub bridge response")?;
-            if read == 0 {
-                return Err(anyhow!(
-                    "Neo Aegisub bridge closed before the reply header ended"
-                ));
-            }
-            received.extend_from_slice(&chunk[..read]);
-        };
-        let header: Value = serde_json::from_slice(&received[..header_end])
-            .context("invalid Neo Aegisub bridge response")?;
-        if header.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err(anyhow!(
-                header
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Neo Aegisub command failed")
-                    .to_owned()
-            ));
+                .context("Neo Aegisub bridge closed before the body ended")?;
+            self.checkin(stream);
+            return Ok((header, body));
         }
-        let length = header
-            .get("byte_length")
-            .and_then(Value::as_u64)
-            .context("bridge reply has no byte_length")? as usize;
-        if length > max_body {
-            return Err(anyhow!(
-                "bridge reply body of {length} bytes exceeds {max_body}"
-            ));
-        }
-        // Bytes that arrived with the header are the start of the body.
-        let mut body = received.split_off(header_end + 1);
-        if body.len() > length {
-            return Err(anyhow!(
-                "bridge sent {} bytes after its header, expected {length}",
-                body.len()
-            ));
-        }
-        let have = body.len();
-        body.resize(length, 0);
-        stream
-            .read_exact(&mut body[have..])
-            .await
-            .context("Neo Aegisub bridge closed before the body ended")?;
-        Ok((header, body))
+        Err(anyhow!("Neo Aegisub bridge closed unexpectedly"))
     }
 
     /// Requests one audio waveform or spectrum bitmap.
@@ -1509,6 +1708,9 @@ struct Workspace {
     _property_events: Vec<Subscription>,
     _command_search_events: Subscription,
     pending_edits: Arc<AtomicU64>,
+    catalog_debounce_seq: Arc<AtomicU64>,
+    poll_wake: PollWake,
+    last_state_sig: Option<StateSignature>,
     editor_line_id: i64,
     editor_dirty_line: i64,
     pending_text_selection: Option<[usize; 2]>,
@@ -1547,7 +1749,7 @@ impl Workspace {
         self.audio.clear_tiles(cx);
     }
 
-    fn new(bridge: Bridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(bridge: Bridge, poll_wake: PollWake, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         let font_filter = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1731,6 +1933,9 @@ impl Workspace {
                 appearance: Appearance::default(),
                 revision: 0,
                 details_revision: 0,
+                selection_revision: 0,
+                option_revision: 0,
+                events_revision: 0,
                 video: false,
                 video_path: String::new(),
                 subtitles_provider: String::new(),
@@ -1829,6 +2034,9 @@ impl Workspace {
             _property_events: property_events,
             _command_search_events: command_search_events,
             pending_edits,
+            catalog_debounce_seq: Arc::new(AtomicU64::new(0)),
+            poll_wake,
+            last_state_sig: None,
             editor_line_id: -1,
             editor_dirty_line: -1,
             pending_text_selection: None,
@@ -1888,13 +2096,18 @@ impl Workspace {
                 }
             }
         }
-        let command_state_changed = snapshot.revision != self.snapshot.revision
-            || snapshot.selected != self.snapshot.selected
-            || snapshot.video != self.snapshot.video
-            || snapshot.timecodes != self.snapshot.timecodes
-            || snapshot.show_toolbar != self.snapshot.show_toolbar;
         let document_changed = snapshot.file != self.snapshot.file;
         let details_changed = snapshot.details_revision != self.snapshot.details_revision;
+        let catalog_immediate = snapshot.modified != self.snapshot.modified
+            || snapshot.selected.len().min(2) != self.snapshot.selected.len().min(2)
+            || snapshot.video != self.snapshot.video
+            || snapshot.timecodes != self.snapshot.timecodes
+            || snapshot.show_toolbar != self.snapshot.show_toolbar
+            || document_changed
+            || details_changed;
+        let catalog_debounced = !catalog_immediate
+            && (snapshot.revision != self.snapshot.revision
+                || snapshot.selected != self.snapshot.selected);
         if document_changed {
             self.document.style_form.dirty.clear();
             self.document.script_form.dirty.clear();
@@ -1909,8 +2122,7 @@ impl Workspace {
         {
             self.clear_audio_image(cx);
             self.audio.tile_inflight.clear();
-            self.audio.gesture = None;
-            self.audio.dragging = false;
+            self.audio.clear_drag_state(cx);
         }
         let active_exists = snapshot.lines.iter().any(|line| line.id == snapshot.active);
         let selected = if active_exists { snapshot.active } else { -1 };
@@ -1966,17 +2178,25 @@ impl Workspace {
                 }
             }
         }
+        self.last_state_sig = Some(snapshot.state_signature());
         self.snapshot = snapshot;
         self.audio.sync_playback(&self.snapshot.audio, cx);
-        self.audio.follow_playback(&self.snapshot.audio);
+        if self.audio.follow_playback(&self.snapshot.audio) {
+            self.audio.sync_viewport(cx);
+        }
+        if self.snapshot.playing || self.snapshot.audio.playing {
+            self.poll_wake.wake();
+        }
         self.sync_script_dialog(cx);
         if !self.snapshot.modified {
             if let Some(action) = self.after_save.take() {
                 self.invoke(json!({"op": "command", "name": action, "direct": true}), cx);
             }
         }
-        if command_state_changed {
+        if catalog_immediate {
             self.refresh_catalog(cx);
+        } else if catalog_debounced {
+            self.schedule_catalog_refresh(cx);
         }
         if details_changed || document_changed || media_changed {
             self.refresh_document(cx);
@@ -2018,20 +2238,33 @@ impl Workspace {
         let frame = self.snapshot.frame;
         let playing = self.snapshot.playing;
         let audio_playing = self.snapshot.audio.playing;
+        let audio_start = self.snapshot.audio.start;
+        let audio_end = self.snapshot.audio.end;
         self.snapshot.frame = playback.frame;
         self.snapshot.video_time = playback.video_time;
         self.snapshot.playing = playback.playing;
         self.snapshot.audio.playing = playback.audio_playing;
         self.snapshot.audio.position = playback.audio_position;
+        if !self.audio.is_dragging_or_pending()
+            && playback.audio_epoch == self.snapshot.audio.epoch
+        {
+            self.snapshot.audio.start = playback.audio_start;
+            self.snapshot.audio.end = playback.audio_end;
+        }
         self.audio.sync_playback(&self.snapshot.audio, cx);
         let scrolled = self.audio.follow_playback(&self.snapshot.audio);
-        if scrolled && self.active_panel == Panel::Subtitles {
-            self.refresh_audio(cx);
+        if scrolled {
+            self.audio.sync_viewport(cx);
+            if self.active_panel == Panel::Subtitles {
+                self.refresh_audio(cx);
+            }
         }
         // Repaint only when a visible playback value changes.
         if self.snapshot.frame != frame
             || self.snapshot.playing != playing
             || self.snapshot.audio.playing != audio_playing
+            || self.snapshot.audio.start != audio_start
+            || self.snapshot.audio.end != audio_end
             || scrolled
         {
             cx.notify();
@@ -4203,6 +4436,10 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
+                Some(name) if is_fast_audio_command(name) => {
+                    self.audio_command_fast(name.to_owned(), cx);
+                    return;
+                }
                 Some(name)
                     if name.starts_with("audio/go_to") || name.starts_with("audio/scroll/") =>
                 {
@@ -4334,6 +4571,15 @@ impl Workspace {
                 _ => {}
             }
         }
+        if payload["op"] == "audio_action"
+            && matches!(
+                payload["action"].as_str(),
+                Some("snap" | "gain" | "volume" | "rate")
+            )
+        {
+            self.audio_action_fast(payload, cx);
+            return;
+        }
         if payload["op"] == "command" && self.selected_line >= 0 {
             let range = self.editor.read(cx).selected_range();
             payload["text_selection"] = json!([range.start, range.end]);
@@ -4388,8 +4634,14 @@ impl Workspace {
                             _ => {}
                         }
                     }
-                    view.refresh_catalog(cx);
-                    view.refresh_document(cx);
+                    if payload["op"] == "preferences"
+                        || (payload["op"] == "command"
+                            && payload["name"]
+                                .as_str()
+                                .is_some_and(command_changes_catalog_without_revision))
+                    {
+                        view.refresh_catalog(cx);
+                    }
                     if view.active_panel == Panel::Attachments {
                         view.attachment_request(json!({"action":"state"}), cx);
                     }
@@ -5430,94 +5682,361 @@ impl Workspace {
         }
     }
 
-    fn begin_audio_drag(
-        &mut self,
-        ms: i64,
-        right: bool,
-        control: bool,
-        alt: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.audio.drag_loading {
-            return;
-        }
-        self.audio.dragging = true;
-        self.audio.finish_drag = false;
-        self.audio.drag_moved = false;
-        self.audio.pending_ms = None;
-        self.audio.drag_loading = true;
-        let sensitivity = (self.audio.span * self.snapshot.audio.drag_sensitivity
+    fn audio_command_fast(&mut self, name: String, cx: &mut Context<Self>) {
+        let bridge = self.bridge.clone();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = bridge
+                .call(json!({"op":"command", "name":name, "audio_state":true}))
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                match result {
+                    Ok(reply) => {
+                        let was_video = view.snapshot.playing;
+                        let was_audio = view.snapshot.audio.playing;
+                        if let Some(playing) = reply["playing"].as_bool() {
+                            view.snapshot.playing = playing;
+                        }
+                        if let Ok(state) = serde_json::from_value::<AudioState>(reply["audio"].clone())
+                        {
+                            view.snapshot.audio = state;
+                        }
+                        view.audio.sync_playback(&view.snapshot.audio, cx);
+                        if view.snapshot.audio.playing || view.snapshot.playing {
+                            view.poll_wake.wake();
+                        }
+                        if was_video != view.snapshot.playing
+                            || was_audio != view.snapshot.audio.playing
+                        {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        view.status = format!("操作失败：{error}");
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn audio_action_fast(&mut self, payload: Value, cx: &mut Context<Self>) {
+        let is_gain = payload["action"] == "gain";
+        let bridge = self.bridge.clone();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = bridge.call(payload).await;
+            let _ = weak.update(cx, |view, cx| {
+                match result {
+                    Ok(reply) => {
+                        if let Ok(state) = serde_json::from_value::<AudioState>(reply) {
+                            view.audio.gain = state.gain;
+                            view.snapshot.audio = state;
+                            view.audio.sync_playback(&view.snapshot.audio, cx);
+                            if is_gain {
+                                view.refresh_audio(cx);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        view.status = format!("音频操作失败：{error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn audio_drag_sensitivity(&self) -> i64 {
+        (self.audio.span * self.snapshot.audio.drag_sensitivity
             / f32::from(self.audio.bounds.borrow().size.width).max(1.) as i64)
-            .clamp(1, 10000);
-        let snap = if self.snapshot.audio.snap != self.audio.snap_inverted {
+            .clamp(1, 10000)
+    }
+
+    fn audio_drag_snap(&self, snap_inverted: bool) -> i64 {
+        if self.snapshot.audio.snap != snap_inverted {
             (self.audio.span * self.snapshot.audio.snap_distance
                 / f32::from(self.audio.bounds.borrow().size.width).max(1.) as i64)
                 .clamp(0, 10000)
         } else {
             0
-        };
+        }
+    }
+
+    fn begin_audio_drag(&mut self, down: AudioDragDown, cx: &mut Context<Self>) {
+        self.audio.pointer_down = true;
+        self.audio.finish_drag = false;
+        self.audio.drag_moved = false;
+        self.audio.pending_ms = None;
+        self.audio.snap_inverted = down.snap_inverted;
+        let sensitivity = self.audio_drag_sensitivity();
+        let (current_start, current_end) = self.audio.effective_selection(&self.snapshot.audio);
+        if let Some((optimistic, preview)) = OptimisticDrag::begin(
+            down,
+            current_start,
+            current_end,
+            sensitivity,
+            self.snapshot.audio.duration,
+            self.snapshot.audio.drag_timing,
+            self.snapshot.audio.karaoke,
+        ) {
+            self.audio.optimistic = Some(optimistic);
+            self.audio.set_drag_overlay(true, Some(preview), cx);
+        } else {
+            self.audio.optimistic = None;
+            self.audio.set_drag_overlay(true, None, cx);
+        }
+        if self.audio.drag_inflight {
+            // Never drop rapid clicks: supersede any unsent down and drop stale
+            // drag updates from the previous gesture once its RPC completes.
+            self.audio.queued_down = Some(down);
+            self.audio.gesture = None;
+            return;
+        }
+        self.dispatch_audio_down(down, cx);
+    }
+
+    fn move_audio_drag(
+        &mut self,
+        position_x: gpui_kit::Pixels,
+        snap_inverted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.audio.drag_moved
+            && f32::from(position_x - self.audio.drag_origin_x).abs() < 3.
+        {
+            return;
+        }
+        self.audio.drag_moved = true;
+        self.audio.snap_inverted = snap_inverted;
+        let ms = self.audio.time_at(position_x, &self.snapshot.audio);
+        if let Some(optimistic) = self.audio.optimistic {
+            self.audio
+                .set_drag_overlay(true, Some(optimistic.moved(ms)), cx);
+        }
+        self.audio.pending_ms = Some(ms);
+        self.flush_audio_drag(cx);
+    }
+
+    fn end_audio_drag(
+        &mut self,
+        button: gpui_kit::MouseButton,
+        position_x: gpui_kit::Pixels,
+        snap_inverted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.audio.pointer_down || Some(button) != self.audio.drag_button {
+            return;
+        }
+        self.audio.pointer_down = false;
+        self.audio.drag_button = None;
+        self.audio.snap_inverted = snap_inverted;
+        if self.audio.drag_moved {
+            let ms = self.audio.time_at(position_x, &self.snapshot.audio);
+            if let Some(optimistic) = self.audio.optimistic {
+                self.audio
+                    .set_drag_overlay(false, Some(optimistic.moved(ms)), cx);
+            }
+            self.audio.optimistic = None;
+            self.audio.pending_ms = Some(ms);
+            self.audio.finish_drag = true;
+            self.flush_audio_drag(cx);
+        } else {
+            self.audio.optimistic = None;
+            self.audio.pending_ms = None;
+            self.audio.finish_drag = false;
+            if !self.audio.drag_inflight && self.audio.queued_down.is_none() {
+                self.audio.gesture = None;
+                self.audio.set_drag_overlay(false, None, cx);
+                cx.notify();
+            } else {
+                // Keep the optimistic preview visible while the `down` RPC
+                // finishes so there is no snap-back frame.
+                let preview = self.audio.drag_preview;
+                self.audio.set_drag_overlay(false, preview, cx);
+            }
+        }
+    }
+
+    fn dispatch_audio_down(&mut self, down: AudioDragDown, cx: &mut Context<Self>) {
+        self.audio.drag_inflight = true;
+        let sensitivity = self.audio_drag_sensitivity();
+        let snap = self.audio_drag_snap(down.snap_inverted);
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            let result = bridge.call(json!({"op":"audio_action", "action":"down", "ms":ms, "right":right, "control":control, "alt":alt, "sensitivity":sensitivity, "snap":snap})).await;
+            let result = bridge
+                .call(json!({
+                    "op": "audio_action",
+                    "action": "down",
+                    "ms": down.ms,
+                    "right": down.right,
+                    "control": down.control,
+                    "alt": down.alt,
+                    "sensitivity": sensitivity,
+                    "snap": snap,
+                }))
+                .await;
             let _ = weak.update(cx, |view, cx| {
-                view.audio.drag_loading = false;
+                view.audio.drag_inflight = false;
                 match result {
                     Ok(reply) => {
-                        view.audio.gesture = reply["gesture"].as_u64();
+                        let gesture = reply["gesture"].as_u64();
                         if let Ok(state) = serde_json::from_value::<AudioState>(reply) {
+                            view.sync_autocommit_active_line(&state);
                             view.snapshot.audio = state;
                             view.audio.sync_playback(&view.snapshot.audio, cx);
                         }
-                        view.flush_audio_drag(cx);
+                        if let Some(next_down) = view.audio.queued_down.take() {
+                            view.dispatch_audio_down(next_down, cx);
+                            return;
+                        }
+                        view.audio.gesture = gesture;
+                        if view.audio.pending_ms.is_some() {
+                            view.flush_audio_drag(cx);
+                            return;
+                        }
+                        if !view.audio.pointer_down {
+                            view.audio.gesture = None;
+                            view.audio.set_drag_overlay(false, None, cx);
+                            cx.notify();
+                        } else if view.snapshot.audio.karaoke {
+                            cx.notify();
+                        } else {
+                            view.audio.set_drag_overlay(
+                                true,
+                                Some((view.snapshot.audio.start, view.snapshot.audio.end)),
+                                cx,
+                            );
+                        }
                     }
-                    Err(error) => { view.audio.dragging = false; view.status = format!("音频选区失败：{error}"); }
+                    Err(error) => {
+                        view.audio.clear_drag_state(cx);
+                        view.status = format!("音频选区失败：{error}");
+                        cx.notify();
+                    }
                 }
-                cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn flush_audio_drag(&mut self, cx: &mut Context<Self>) {
-        if self.audio.drag_loading {
+        if self.audio.drag_inflight {
+            return;
+        }
+        if let Some(next_down) = self.audio.queued_down.take() {
+            self.dispatch_audio_down(next_down, cx);
             return;
         }
         let (Some(gesture), Some(ms)) = (self.audio.gesture, self.audio.pending_ms.take()) else {
             return;
         };
-        self.audio.drag_loading = true;
+        self.audio.drag_inflight = true;
         let finished = self.audio.finish_drag;
-        let dragged = self.audio.drag_moved;
         if finished {
-            self.audio.dragging = false;
+            self.audio.finish_drag = false;
         }
+        let dragged = self.audio.drag_moved;
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
-        let snap = if self.snapshot.audio.snap != self.audio.snap_inverted {
-            (self.audio.span * self.snapshot.audio.snap_distance
-                / f32::from(self.audio.bounds.borrow().size.width).max(1.) as i64)
-                .clamp(0, 10000)
-        } else {
-            0
-        };
+        let snap = self.audio_drag_snap(self.audio.snap_inverted);
         cx.spawn(async move |_, cx| {
-            let result = bridge.call(json!({"op":"audio_action", "action":if finished {"up"} else {"drag"}, "ms":ms, "gesture":gesture, "snap":snap, "dragged":dragged})).await;
+            let result = bridge
+                .call(json!({
+                    "op": "audio_action",
+                    "action": if finished { "up" } else { "drag" },
+                    "ms": ms,
+                    "gesture": gesture,
+                    "snap": snap,
+                    "dragged": dragged,
+                }))
+                .await;
             let _ = weak.update(cx, |view, cx| {
-                view.audio.drag_loading = false;
+                view.audio.drag_inflight = false;
                 match result {
                     Ok(reply) => {
                         if let Ok(state) = serde_json::from_value::<AudioState>(reply) {
+                            view.sync_autocommit_active_line(&state);
                             view.snapshot.audio = state;
                             view.audio.sync_playback(&view.snapshot.audio, cx);
                         }
+                        if let Some(next_down) = view.audio.queued_down.take() {
+                            view.dispatch_audio_down(next_down, cx);
+                            return;
+                        }
+                        if finished {
+                            view.audio.gesture = None;
+                            view.audio.set_drag_overlay(false, None, cx);
+                            cx.notify();
+                            return;
+                        }
+                        if view.audio.pending_ms.is_some() {
+                            view.flush_audio_drag(cx);
+                            return;
+                        }
+                        if !view.audio.pointer_down {
+                            view.audio.gesture = None;
+                            view.audio.set_drag_overlay(false, None, cx);
+                            cx.notify();
+                        } else if view.snapshot.audio.karaoke {
+                            cx.notify();
+                        } else {
+                            // Pointer paused briefly during drag: reflect the
+                            // exact host-snapped boundary on the overlay.
+                            view.audio.set_drag_overlay(
+                                true,
+                                Some((view.snapshot.audio.start, view.snapshot.audio.end)),
+                                cx,
+                            );
+                        }
                     }
-                    Err(error) => { view.audio.dragging = false; view.status = format!("音频拖动失败：{error}"); }
+                    Err(error) => {
+                        view.audio.clear_drag_state(cx);
+                        view.status = format!("音频拖动失败：{error}");
+                        cx.notify();
+                    }
                 }
-                if finished { view.audio.gesture = None; }
-                else { view.flush_audio_drag(cx); }
-                cx.notify();
             });
-        }).detach();
+        })
+        .detach();
+    }
+
+    /// Keeps the active line's cached grid timestamps aligned after a drag
+    /// settles when auto-commit is enabled, without waiting for a full snapshot.
+    fn sync_autocommit_active_line(&mut self, state: &AudioState) {
+        if !state.autocommit || state.karaoke || self.selected_line < 0 {
+            return;
+        }
+        if let Some(line) = self
+            .snapshot
+            .lines
+            .iter_mut()
+            .find(|line| line.id == self.selected_line)
+        {
+            line.start = state.start;
+            line.end = state.end;
+        }
+    }
+
+    fn schedule_catalog_refresh(&mut self, cx: &mut Context<Self>) {
+        let seq = self.catalog_debounce_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let counter = self.catalog_debounce_seq.clone();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            if counter.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            if let Some(view) = weak.upgrade() {
+                let _ = view.update(cx, |view, cx| view.refresh_catalog(cx));
+            }
+        })
+        .detach();
     }
 
     fn spelling_request(&mut self, mut request: Value, cx: &mut Context<Self>) {
@@ -6781,6 +7300,7 @@ impl Workspace {
             return;
         }
         self.catalog_loading = true;
+        self.catalog_debounce_seq.fetch_add(1, Ordering::Relaxed);
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
@@ -9657,6 +10177,35 @@ fn parse_time(value: &str) -> Result<i64> {
         .ok_or_else(|| anyhow!("时间码超出范围"))
 }
 
+fn is_fast_audio_command(name: &str) -> bool {
+    matches!(
+        name,
+        "audio/play/selection"
+            | "audio/play/line"
+            | "audio/play/current"
+            | "audio/play/toggle"
+            | "audio/play/selection/before"
+            | "audio/play/selection/after"
+            | "audio/play/selection/begin"
+            | "audio/play/selection/end"
+            | "audio/play/to_end"
+            | "audio/stop"
+    )
+}
+
+fn command_changes_catalog_without_revision(name: &str) -> bool {
+    name.starts_with("audio/opt/")
+        || name == "audio/karaoke"
+        || name.starts_with("audio/view/")
+        || name.starts_with("app/toggle/")
+        || name.starts_with("video/tool/")
+        || name == "video/show_overscan"
+        || name == "app/language"
+        || name.starts_with("subtitle/grid/")
+        || name.starts_with("grid/tags/")
+        || name == "grid/tag/cycle_hiding"
+}
+
 fn set_status(
     weak: &gpui_kit::WeakEntity<Workspace>,
     cx: &mut gpui_kit::AsyncApp,
@@ -9723,9 +10272,12 @@ impl Render for Workspace {
         }
         self.audio.set_cursor_visible(
             self.active_panel == Panel::Subtitles
+                && self.show_audio
                 && self.notices.is_empty()
                 && self.snapshot.progress.is_none()
                 && self.script_dialog.is_none()
+                && self.host_dialog.is_none()
+                && self.color_dialog.is_none()
                 && !self.theme_reveal.is_active(),
             cx,
         );
@@ -10725,8 +11277,9 @@ fn open_workspace(
             }
             cx.activate(true);
             window.activate_window();
+            let poll_wake = PollWake::default();
             let workspace = cx.new(|cx| {
-                let mut view = Workspace::new(bridge.clone(), window, cx);
+                let mut view = Workspace::new(bridge.clone(), poll_wake.clone(), window, cx);
                 if let Some(panel) = detached {
                     view.detached = Some(panel);
                     // Go through the normal activation path so the panel asks the
@@ -10812,61 +11365,87 @@ fn open_workspace(
             cx.spawn(async move |cx| {
                 let mut failing_since: Option<Instant> = None;
                 let mut playing = false;
-                let mut last_document_snapshot = Instant::now();
+                let mut synced_once = false;
                 loop {
                     if weak.upgrade().is_none() {
                         break;
                     }
                     let poll_started = Instant::now();
-                    // A full document snapshot is a large reply; during
-                    // playback it competes with the frame requests, so only
-                    // refresh it when the document can actually have changed.
-                    let read_document =
-                        !playing || last_document_snapshot.elapsed() >= Duration::from_millis(800);
-                    let result = if read_document {
-                        poll_bridge.snapshot().await.map(Ok)
+                    if !synced_once {
+                        match poll_bridge.snapshot().await {
+                            Ok(snapshot) => {
+                                failing_since = None;
+                                synced_once = true;
+                                playing = snapshot.playing || snapshot.audio.playing;
+                                if let Some(view) = weak.upgrade() {
+                                    let _ = view.update(cx, |view, cx| {
+                                        if view.status.starts_with("Neo Aegisub 连接中断") {
+                                            view.status = "已重新连接 Neo Aegisub".into();
+                                        }
+                                        view.apply_snapshot(snapshot, cx);
+                                    });
+                                }
+                            }
+                            Err(error) => {
+                                let since = *failing_since.get_or_insert_with(Instant::now);
+                                set_status(&weak, cx, format!("Neo Aegisub 连接中断：{error}"));
+                                if since.elapsed() >= Duration::from_secs(15) {
+                                    cx.update(|app| app.quit());
+                                    break;
+                                }
+                            }
+                        }
                     } else {
-                        poll_bridge.playback().await.map(Err)
-                    };
-                    match result {
-                        Ok(Ok(snapshot)) => {
-                            failing_since = None;
-                            last_document_snapshot = Instant::now();
-                            playing = snapshot.playing || snapshot.audio.playing;
-                            if let Some(view) = weak.upgrade() {
-                                let _ = view.update(cx, |view, cx| {
-                                    if view.status.starts_with("Neo Aegisub 连接中断") {
-                                        view.status = "已重新连接 Neo Aegisub".into();
+                        match poll_bridge.playback().await {
+                            Ok(playback) => {
+                                failing_since = None;
+                                playing = playback.playing || playback.audio_playing;
+                                let mut needs_snapshot = false;
+                                if let Some(view) = weak.upgrade() {
+                                    let _ = view.update(cx, |view, cx| {
+                                        if view.status.starts_with("Neo Aegisub 连接中断") {
+                                            view.status = "已重新连接 Neo Aegisub".into();
+                                            cx.notify();
+                                        }
+                                        view.apply_playback(playback, cx);
+                                        let sig_changed = view.last_state_sig
+                                            != Some(playback.state_signature())
+                                            || playback.pending_events;
+                                        needs_snapshot =
+                                            sig_changed && !view.audio.is_dragging_or_pending();
+                                    });
+                                }
+                                if needs_snapshot {
+                                    if let Ok(snapshot) = poll_bridge.snapshot().await {
+                                        playing = snapshot.playing || snapshot.audio.playing;
+                                        if let Some(view) = weak.upgrade() {
+                                            let _ = view.update(cx, |view, cx| {
+                                                view.apply_snapshot(snapshot, cx);
+                                            });
+                                        }
                                     }
-                                    view.apply_snapshot(snapshot, cx);
-                                });
+                                }
                             }
-                        }
-                        Ok(Err(playback)) => {
-                            failing_since = None;
-                            playing = playback.playing || playback.audio_playing;
-                            if let Some(view) = weak.upgrade() {
-                                let _ = view.update(cx, |view, cx| {
-                                    view.apply_playback(playback, cx);
-                                });
-                            }
-                        }
-                        Err(error) => {
-                            let since = *failing_since.get_or_insert_with(Instant::now);
-                            set_status(&weak, cx, format!("Neo Aegisub 连接中断：{error}"));
-                            // A host that stalls while loading audio must not take
-                            // the window down with it; only a bridge that stays
-                            // unreachable this long ends the session.
-                            if since.elapsed() >= Duration::from_secs(15) {
-                                cx.update(|app| app.quit());
-                                break;
+                            Err(error) => {
+                                let since = *failing_since.get_or_insert_with(Instant::now);
+                                set_status(&weak, cx, format!("Neo Aegisub 连接中断：{error}"));
+                                // A host that stalls while loading audio must not take
+                                // the window down with it; only a bridge that stays
+                                // unreachable this long ends the session.
+                                if since.elapsed() >= Duration::from_secs(15) {
+                                    cx.update(|app| app.quit());
+                                    break;
+                                }
                             }
                         }
                     }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(if playing { 16 } else { 350 })
-                            .saturating_sub(poll_started.elapsed()))
-                        .await;
+                    let wait_for = Duration::from_millis(if playing { 16 } else { 350 })
+                        .saturating_sub(poll_started.elapsed());
+                    futures_lite::future::or(
+                        cx.background_executor().timer(wait_for),
+                        poll_wake.wait(),
+                    )
+                    .await;
                 }
             })
             .detach();
@@ -10941,7 +11520,7 @@ fn run(endpoint: String, token: String) -> Result<()> {
                 }
             })
             .detach();
-            let bridge = Bridge { endpoint, token };
+            let bridge = Bridge::new(endpoint, token);
             if let Err(error) = open_workspace(cx, bridge, None, None) {
                 eprintln!("Could not create GPUI window: {error:#}");
                 cx.quit();

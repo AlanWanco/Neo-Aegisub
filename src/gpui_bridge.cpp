@@ -29,6 +29,7 @@
 #include "ass_file.h"
 #include "async_video_provider.h"
 #include "audio_controller.h"
+#include "audio_timing.h"
 #include "auto4_base.h"
 #include "dialogs.h"
 #include "command/command.h"
@@ -115,6 +116,7 @@ ScriptDialogState *script_dialog = nullptr;
 int64_t next_script_dialog_id = 0;
 
 int attached_clients = 0;
+uint64_t events_revision = 1;
 
 void AttachClient() {
 	std::lock_guard<std::mutex> lock(notice_mutex);
@@ -190,18 +192,21 @@ void gpui::PushNotice(std::string title, std::string body) {
 	std::lock_guard<std::mutex> lock(notice_mutex);
 	if (attached_clients == 0) return;
 	pending_notices.push_back({std::move(title), std::move(body), {}, {}});
+	++events_revision;
 }
 
 void gpui::PushNotice(std::string title, std::string body, std::string suppress_option) {
 	std::lock_guard<std::mutex> lock(notice_mutex);
 	if (attached_clients == 0) return;
 	pending_notices.push_back({std::move(title), std::move(body), std::move(suppress_option), {}});
+	++events_revision;
 }
 
 void gpui::PushNotice(std::string title, std::string body, std::string suppress_option, std::string kind) {
 	std::lock_guard<std::mutex> lock(notice_mutex);
 	if (attached_clients == 0) return;
 	pending_notices.push_back({std::move(title), std::move(body), std::move(suppress_option), std::move(kind)});
+	++events_revision;
 }
 
 void gpui::PushChoice(std::string title, std::string body, std::string suppress_option,
@@ -212,12 +217,14 @@ void gpui::PushChoice(std::string title, std::string body, std::string suppress_
 	pending_notices.push_back({std::move(title), std::move(body), std::move(suppress_option),
 		std::move(kind), std::move(choices)});
 	pending_choices.push_back(std::move(apply));
+	++events_revision;
 }
 
 void gpui::PushCommand(std::string name) {
 	std::lock_guard<std::mutex> lock(notice_mutex);
 	if (attached_clients == 0) return;
 	pending_commands.push_back(std::move(name));
+	++events_revision;
 }
 
 int gpui::AskChoice(std::string title, std::string body, std::string suppress_option,
@@ -247,9 +254,11 @@ json::Object gpui::AskScriptDialog(json::Object& request) {
 		encoded.erase(std::remove(encoded.begin(), encoded.end(), '\n'), encoded.end());
 		ScriptDialogState pending{id, std::move(encoded), std::nullopt};
 		script_dialog = &pending;
+		{ std::lock_guard<std::mutex> lock(notice_mutex); ++events_revision; }
 		while (!pending.response && FrontendAttached() && !ProgressCancelled())
 			EventLoop::Current().Pump(8);
 		script_dialog = nullptr;
+		{ std::lock_guard<std::mutex> lock(notice_mutex); ++events_revision; }
 		if (pending.response) answer = std::move(*pending.response);
 	};
 	if (EventLoop::Current().OnLoopThread()) ask();
@@ -260,6 +269,7 @@ json::Object gpui::AskScriptDialog(json::Object& request) {
 void gpui::PushStatus(std::string text) {
 	std::lock_guard<std::mutex> lock(notice_mutex);
 	pending_status = std::move(text);
+	++events_revision;
 }
 
 void gpui::PushProgress(std::string title, std::string message, double fraction,
@@ -274,11 +284,13 @@ void gpui::PushProgress(std::string title, std::string message, double fraction,
 	progress_state.message = std::move(message);
 	progress_state.fraction = fraction;
 	progress_state.cancellable = cancellable;
+	++events_revision;
 }
 
 void gpui::ClearProgress() {
 	std::lock_guard<std::mutex> lock(notice_mutex);
 	progress_state = ProgressState{};
+	++events_revision;
 }
 
 bool gpui::ProgressCancelled() {
@@ -299,6 +311,10 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 	uint64_t revision = 1;
 	uint64_t details_revision = 1;
 	agi::signal::Connection commit_connection;
+	uint64_t selection_revision = 1;
+	agi::signal::Connection selection_connection;
+	std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+	bool request_keep_alive = false;
 	AsyncVideoProvider *observed_provider = nullptr;
 	std::string token = make_token();
 	/// ASS file last written for mpv's subtitle track; removed when replaced or on Stop.
@@ -311,6 +327,9 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 			if (type == AssFile::COMMIT_NEW || (type & (AssFile::COMMIT_STYLES | AssFile::COMMIT_SCRIPTINFO)))
 				++details_revision;
 		});
+		selection_connection = context->selectionController->AddSelectionListener([this] {
+			++selection_revision;
+		});
 	}
 
 	~Impl() { Stop(); }
@@ -321,30 +340,42 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 
 	void OnDisconnect(int) override { DetachClient(); }
 
+	struct ScopedKeepAlive {
+		bool &slot;
+		bool previous;
+		ScopedKeepAlive(bool &slot, bool value) : slot(slot), previous(slot) { slot = value; }
+		~ScopedKeepAlive() { slot = previous; }
+	};
+
 	void OnRequest(int client, std::string const& request) override {
+		ScopedKeepAlive keep_alive_scope(request_keep_alive, false);
 		try {
 			Handle(request, client);
 		}
 		catch (std::exception const& error) {
+			request_keep_alive = false;
 			Reply(client, "{\"ok\":false,\"error\":" + quote_json(error.what()) + "}");
 		}
 		catch (agi::Exception const& error) {
+			request_keep_alive = false;
 			Reply(client, "{\"ok\":false,\"error\":" + quote_json(error.GetMessage()) + "}");
 		}
 		catch (...) {
+			request_keep_alive = false;
 			Reply(client, R"({"ok":false,"error":"unknown bridge error"})");
 		}
 	}
 
 	void Reply(int client, std::string response) {
-		server.Send(client, std::move(response));
+		server.Send(client, std::move(response), {}, request_keep_alive);
 	}
 
 	/// Raw replies send `head`, a newline, then `body` bytes verbatim. The body is
 	/// moved out of the reply: never copied, escaped, or parsed as JSON.
 	void Reply(int client, gpui::RawReply reply) {
 		server.Send(client, std::move(reply.head),
-		            std::string_view(reinterpret_cast<char const *>(reply.body.data()), reply.body.size()));
+		            std::string_view(reinterpret_cast<char const *>(reply.body.data()), reply.body.size()),
+		            request_keep_alive);
 	}
 
 	/// Writes the current script to a temporary ASS file for mpv's subtitle track
@@ -370,6 +401,8 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 	}
 
 	void Stop() {
+		*alive = false;
+		alive = std::make_shared<bool>(true);
 		video_frames.Close();
 		server.Close();
 		observed_provider = nullptr;
@@ -395,6 +428,8 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 			return;
 		}
 		std::string const& op = op_it->second;
+		if (auto ka = object.find("keep_alive"); ka != object.end() && static_cast<json::Boolean const&>(ka->second))
+			request_keep_alive = true;
 
 		// Loading can pump nested requests for choices; consume the callback first.
 		if (on_frontend_ready) {
@@ -440,7 +475,19 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		if (op == "subtitle_layer") { Reply(client, gpui::SubtitleLayer(context, object)); return; }
 		if (op == "visual") { Reply(client, visual.Interact(object)); return; }
 		if (op == "native_subtitles") { Reply(client, NativeSubtitles()); return; }
-		if (op == "audio_render") { Reply(client, audio.Render(object)); return; }
+		if (op == "audio_render") {
+			bool const keep_alive = request_keep_alive;
+			std::weak_ptr<bool> token_alive = alive;
+			server.Defer(client);
+			audio.RenderAsync(object, [this, client, keep_alive, token_alive](gpui::RawReply reply) {
+				auto guard = token_alive.lock();
+				if (!guard || !*guard) return;
+				server.Send(client, std::move(reply.head),
+				            std::string_view(reinterpret_cast<char const *>(reply.body.data()), reply.body.size()),
+				            keep_alive);
+			});
+			return;
+		}
 		if (op == "audio_action") { Reply(client, audio.Interact(object)); return; }
 		if (op == "automation_manager") { Reply(client, gpui::AutomationManager(context, object)); return; }
         if (op == "dialog") {
@@ -558,15 +605,37 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 			observed_provider = provider;
 			++video_epoch;
 		}
+		uint64_t ev_rev = 0;
+		bool pending_events = false;
+		{
+			std::lock_guard<std::mutex> lock(notice_mutex);
+			ev_rev = events_revision;
+			pending_events = !pending_notices.empty() || !pending_commands.empty()
+				|| !pending_status.empty() || progress_state.active || script_dialog != nullptr;
+		}
+		TimeRange const audio_range = context->audioController->GetPrimaryPlaybackRange();
 		std::ostringstream out;
 		out << "{\"ok\":true"
 		    << ",\"video\":" << (provider ? "true" : "false")
 		    << ",\"video_epoch\":" << video_epoch
+		    << ",\"timecodes\":" << (context->project->Timecodes().IsLoaded() ? "true" : "false")
 		    << ",\"playing\":" << (context->videoController->IsPlaying() ? "true" : "false")
 		    << ",\"frame\":" << context->videoController->GetFrameN()
 		    << ",\"video_time\":" << (provider ? context->videoController->TimeAtFrame(context->videoController->GetFrameN()) : 0)
 		    << ",\"audio_playing\":" << (context->audioController->IsPlaying() ? "true" : "false")
 		    << ",\"audio_position\":" << context->audioController->GetPlaybackPosition()
+		    << ",\"audio_epoch\":" << audio.Epoch()
+		    << ",\"audio_render_revision\":" << audio.RenderRevision()
+		    << ",\"audio_start\":" << audio_range.begin()
+		    << ",\"audio_end\":" << audio_range.end()
+		    << ",\"revision\":" << revision
+		    << ",\"details_revision\":" << details_revision
+		    << ",\"selection_revision\":" << selection_revision
+		    << ",\"option_revision\":" << agi::OptionValueRevision()
+		    << ",\"events_revision\":" << ev_rev
+		    << ",\"pending_events\":" << (pending_events ? "true" : "false")
+		    << ",\"modified\":" << (context->subsController->IsModified() ? "true" : "false")
+		    << ",\"dark\":" << (ui::IsDark() ? "true" : "false")
 		    << '}';
 		return out.str();
 	}
@@ -586,6 +655,9 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		    << ",\"appearance\":" << gpui::Appearance()
 		    << ",\"can_save\":" << (context->subsController->CanSave() ? "true" : "false")
 		    << ",\"revision\":" << revision << ",\"details_revision\":" << details_revision
+		    << ",\"selection_revision\":" << selection_revision
+		    << ",\"option_revision\":" << agi::OptionValueRevision()
+		    << ",\"events_revision\":" << [&] { std::lock_guard<std::mutex> lock(notice_mutex); return events_revision; }()
 		    << ",\"video\":" << (context->project->VideoProvider() ? "true" : "false")
 		    << ",\"video_path\":" << quote_json(current_provider ? context->project->VideoName().string() : std::string())
 		    << ",\"subtitles_provider\":" << quote_json(current_provider ? current_provider->GetSubtitlesProviderName() : std::string())
@@ -1056,6 +1128,11 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 			return R"({"ok":true})";
 		}
 		cmd::call(name, context);
+		if (auto item = object.find("audio_state"); item != object.end() && static_cast<json::Boolean const&>(item->second)) {
+			return std::string("{\"ok\":true,\"playing\":")
+				+ (context->videoController->IsPlaying() ? "true" : "false")
+				+ ",\"audio\":" + audio.Snapshot() + "}";
+		}
 		return R"({"ok":true})";
 	}
 };

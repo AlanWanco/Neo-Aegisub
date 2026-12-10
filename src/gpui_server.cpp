@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -46,14 +47,20 @@ void close_socket(socket_t socket) {
 #endif
 }
 
-bool set_nonblocking(socket_t socket) {
+bool prepare_socket(socket_t socket) {
 #ifdef _WIN32
 	u_long on = 1;
 	return ioctlsocket(socket, FIONBIO, &on) == 0;
 #else
 	int const flags = fcntl(socket, F_GETFL, 0);
-	return flags != -1 && fcntl(socket, F_SETFL, flags | O_NONBLOCK) != -1;
+	return flags != -1 && fcntl(socket, F_SETFL, flags | O_NONBLOCK) != -1
+		&& fcntl(socket, F_SETFD, FD_CLOEXEC) != -1;
 #endif
+}
+
+void set_nodelay(socket_t socket) {
+	int on = 1;
+	setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char const *>(&on), sizeof on);
 }
 
 bool send_bytes(socket_t socket, char const *data, size_t size, size_t &written) {
@@ -111,7 +118,7 @@ bool SocketServer::Listen(unsigned short &port) {
 	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	address.sin_port = 0;
 	bool const bound = ::bind(socket, reinterpret_cast<sockaddr *>(&address), sizeof address) == 0;
-	if (!bound || ::listen(socket, 8) != 0 || !set_nonblocking(socket)) {
+	if (!bound || ::listen(socket, 8) != 0 || !prepare_socket(socket)) {
 		close_socket(socket);
 		return false;
 	}
@@ -146,7 +153,9 @@ bool SocketServer::Listen(unsigned short &port) {
 		waker_ready = ::connect(waker_client, reinterpret_cast<sockaddr *>(&waker_address), sizeof waker_address) == 0;
 	SOCKET waker_server = waker_ready ? ::accept(waker_listener, nullptr, nullptr) : INVALID_SOCKET;
 	close_socket(waker_listener);
-	if (waker_server != INVALID_SOCKET && set_nonblocking(waker_server)) {
+	if (waker_server != INVALID_SOCKET && prepare_socket(waker_server)) {
+		set_nodelay(waker_server);
+		set_nodelay(waker_client);
 		waker_read = reinterpret_cast<void *>(waker_server);
 		waker_write = reinterpret_cast<void *>(waker_client);
 	}
@@ -157,7 +166,7 @@ bool SocketServer::Listen(unsigned short &port) {
 #else
 	int waker[2] = {-1, -1};
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, waker) == 0
-		&& set_nonblocking(waker[0]) && set_nonblocking(waker[1])) {
+		&& prepare_socket(waker[0]) && prepare_socket(waker[1])) {
 		waker_read = reinterpret_cast<void *>(static_cast<intptr_t>(waker[0]));
 		waker_write = reinterpret_cast<void *>(static_cast<intptr_t>(waker[1]));
 	}
@@ -191,13 +200,20 @@ void SocketServer::Accept() {
 #endif
 		socket_t const socket = ::accept(static_cast<socket_t>(listener), reinterpret_cast<sockaddr *>(&remote), &remote_size);
 		if (socket == invalid_fd) return;
-		if (!set_nonblocking(socket)) {
+		if (!prepare_socket(socket)) {
 			close_socket(socket);
 			continue;
 		}
+		set_nodelay(socket);
+		int client = next_client_id++;
+		if (next_client_id <= 0) next_client_id = 1;
+		while (connections.find(client) != connections.end()) {
+			client = next_client_id++;
+			if (next_client_id <= 0) next_client_id = 1;
+		}
 		Connection connection;
+		connection.id = client;
 		connection.fd = static_cast<int>(socket);
-		int const client = connection.fd;
 		connections.emplace(client, std::move(connection));
 		if (handler) handler->OnConnect(client);
 	}
@@ -206,8 +222,8 @@ void SocketServer::Accept() {
 void SocketServer::Receive(Connection &conn) {
 	char buffer[65536];
 	for (;;) {
-		int const client = conn.fd;
-		auto const got = ::recv(static_cast<socket_t>(client), buffer, sizeof buffer, 0);
+		int const client = conn.id;
+		auto const got = ::recv(static_cast<socket_t>(conn.fd), buffer, sizeof buffer, 0);
 		if (got == 0) {
 			CloseClient(client);
 			return;
@@ -234,14 +250,14 @@ void SocketServer::Dispatch(Connection &conn) {
 		if (newline == std::string::npos) return;
 		std::string request = conn.in.substr(0, newline);
 		conn.in.erase(0, newline + 1);
-		int const client = conn.fd;
+		int const client = conn.id;
 		handler->OnRequest(client, request);
 		if (connections.find(client) == connections.end()) return;
 		if (conn.busy) return;
 	}
 }
 
-void SocketServer::Send(int client, std::string head, std::string_view body) {
+void SocketServer::Send(int client, std::string head, std::string_view body, bool keep_alive) {
 	auto it = connections.find(client);
 	if (it == connections.end()) return;
 	Connection &conn = it->second;
@@ -249,10 +265,16 @@ void SocketServer::Send(int client, std::string head, std::string_view body) {
 	conn.out.push_back('\n');
 	conn.out.append(body);
 	conn.busy = true;
-	// One request gets one reply on its own connection: the reply ends with a
-	// newline and the socket is closed, which is what the frontend waits for.
-	conn.close_after = true;
+	// Persistent clients pass keep_alive so they can reuse the loopback socket
+	// across requests without TCP handshake and TIME_WAIT churn. One-shot
+	// clients close right after the reply is flushed.
+	conn.close_after = !keep_alive;
 	Flush(conn);
+}
+
+void SocketServer::Defer(int client) {
+	auto it = connections.find(client);
+	if (it != connections.end()) it->second.busy = true;
 }
 
 size_t SocketServer::Pending(int client) const {
@@ -261,10 +283,10 @@ size_t SocketServer::Pending(int client) const {
 }
 
 bool SocketServer::Flush(Connection &conn) {
-	int const client = conn.fd;
+	int const client = conn.id;
 	while (conn.out_offset < conn.out.size()) {
 		size_t written = 0;
-		if (!send_bytes(static_cast<socket_t>(client),
+		if (!send_bytes(static_cast<socket_t>(conn.fd),
 				conn.out.data() + conn.out_offset, conn.out.size() - conn.out_offset, written)) {
 			CloseClient(client);
 			return false;
@@ -275,7 +297,10 @@ bool SocketServer::Flush(Connection &conn) {
 	conn.out.clear();
 	conn.out_offset = 0;
 	conn.busy = false;
-	if (conn.close_after) CloseClient(client);
+	if (conn.close_after) {
+		CloseClient(client);
+		return false;
+	}
 	return true;
 }
 
@@ -304,11 +329,14 @@ void SocketServer::Step(int timeout_ms) {
 	if (listener < 0) return;
 
 	// A pipelined request can still be buffered after a response is flushed.
-	for (auto &entry : connections) {
-		if (!entry.second.busy && !entry.second.in.empty()) {
-			auto &conn = entry.second;
-			Dispatch(conn);
-		}
+	std::vector<int> buffered;
+	for (auto const& [id, conn] : connections) {
+		if (!conn.busy && !conn.in.empty()) buffered.push_back(id);
+	}
+	for (int id : buffered) {
+		auto it = connections.find(id);
+		if (it != connections.end() && !it->second.busy && !it->second.in.empty())
+			Dispatch(it->second);
 	}
 
 	std::vector<pollfd_t> fds;
@@ -344,7 +372,7 @@ void SocketServer::Step(int timeout_ms) {
 		short const revents = fds[i + first_client].revents;
 		if (!revents) continue;
 		if (revents & (POLLERR | POLLNVAL)) {
-			CloseClient(conn.fd);
+			CloseClient(conn.id);
 			continue;
 		}
 		if (revents & POLLOUT) {

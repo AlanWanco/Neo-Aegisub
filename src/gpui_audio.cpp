@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "gpui_audio.h"
+#include "gpui_loop.h"
 
 #include "audio_controller.h"
 #include "audio_karaoke.h"
@@ -23,6 +24,11 @@
 #include <libaegisub/cajun/writer.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -66,10 +72,26 @@ public:
 
 namespace gpui {
 struct Audio::Impl {
+	struct RenderJob {
+		int width = 0;
+		int height = 0;
+		int start = 0;
+		int span = 0;
+		int gain = 0;
+		uint64_t epoch = 0;
+		uint64_t render_revision = 0;
+		std::unique_ptr<AudioRendererCanvasProvider> next_renderer;
+		size_t cache_max_bytes = 32 * 1024 * 1024;
+		std::function<void(RawReply)> done;
+	};
+
 	agi::Context *context;
+	// Owned exclusively by the render worker thread once started, except under
+	// the idle_cv barrier in OnProviderChanged() and ~Impl().
 	std::unique_ptr<AudioRendererCanvasProvider> bitmap_provider;
 	AudioRenderer renderer;
-	std::string mode;
+	std::string configured_mode;
+	uint64_t configured_revision = 0;
 	int gain = 800;
 	uint64_t epoch = 1;
 	uint64_t render_revision = 1;
@@ -81,13 +103,37 @@ struct Audio::Impl {
 	std::vector<AudioMarker *> dragging;
 	uint64_t gesture = 0;
 
+	std::mutex render_mutex;
+	std::condition_variable render_cv;
+	std::condition_variable idle_cv;
+	std::deque<RenderJob> render_queue;
+	agi::AudioProvider *worker_provider = nullptr;
+	bool worker_busy = false;
+	bool stopping = false;
+	std::thread render_thread;
+
+	static RawReply MakeEmptyRenderReply(bool loaded, uint64_t reply_epoch, uint64_t reply_revision) {
+		json::Object result;
+		result["ok"] = true;
+		result["loaded"] = loaded;
+		result["epoch"] = static_cast<int64_t>(reply_epoch);
+		result["render_revision"] = static_cast<int64_t>(reply_revision);
+		result["width"] = static_cast<int64_t>(0);
+		result["height"] = static_cast<int64_t>(0);
+		result["pixel_format"] = std::string("bgra8");
+		result["byte_length"] = static_cast<int64_t>(0);
+		result["view_start"] = 0.0;
+		result["span"] = static_cast<int64_t>(0);
+		return {encode(result), {}};
+	}
+
 	explicit Impl(agi::Context *context) : context(context) {
 		renderer.SetAmplitudeScale(1);
 		renderer.SetCacheMaxSize(32 * 1024 * 1024);
+		worker_provider = context->project->AudioProvider();
+		renderer.SetAudioProvider(worker_provider);
 		provider_connection = context->project->AddAudioProviderListener([this](agi::AudioProvider *provider) {
-			renderer.SetAudioProvider(provider);
-			dragging.clear(); ++gesture; ++epoch;
-			marker_range = TimeRange(0, 12000);
+			OnProviderChanged(provider);
 		});
 		timing_connection = context->audioController->AddTimingControllerListener([this] {
 			dragging.clear(); ++gesture;
@@ -95,11 +141,119 @@ struct Audio::Impl {
 		selection_connection = context->selectionController->AddSelectionListener([this] {
 			dragging.clear(); ++gesture;
 		});
-		renderer.SetAudioProvider(context->project->AudioProvider());
 		for (auto name : {"Colour/Audio Display/Spectrum", "Colour/Audio Display/Waveform", "Audio/Display/Waveform Style", "Audio/Renderer/Spectrum/Quality", "Audio/Renderer/Spectrum/FreqCurve", "Audio/Renderer/Spectrum/Memory Max"})
-			option_connections.emplace_back(OPT_SUB(name, [this](auto const&) { mode.clear(); ++render_revision; }));
+			option_connections.emplace_back(OPT_SUB(name, [this](auto const&) {
+				configured_mode.clear();
+				std::lock_guard<std::mutex> lock(render_mutex);
+				++render_revision;
+			}));
 		option_connections.emplace_back(OPT_SUB("Audio/Link", [this](auto const&) { SetGain(gain); }));
 		SetGain(gain);
+		render_thread = std::thread([this] { WorkerLoop(); });
+	}
+
+	~Impl() {
+		provider_connection.Disconnect();
+		timing_connection.Disconnect();
+		selection_connection.Disconnect();
+		option_connections.clear();
+		{
+			std::lock_guard<std::mutex> lock(render_mutex);
+			stopping = true;
+			render_queue.clear();
+		}
+		render_cv.notify_all();
+		if (render_thread.joinable()) render_thread.join();
+	}
+
+	void OnProviderChanged(agi::AudioProvider *provider) {
+		std::deque<RenderJob> dropped;
+		uint64_t next_epoch = 0;
+		uint64_t current_revision = 0;
+		{
+			std::unique_lock<std::mutex> lock(render_mutex);
+			++epoch;
+			next_epoch = epoch;
+			current_revision = render_revision;
+			dropped.swap(render_queue);
+			idle_cv.wait(lock, [this] { return !worker_busy; });
+			worker_provider = provider;
+			renderer.SetAudioProvider(provider);
+		}
+		dragging.clear();
+		++gesture;
+		marker_range = TimeRange(0, 12000);
+		for (auto &job : dropped) {
+			if (job.done) job.done(MakeEmptyRenderReply(provider != nullptr, next_epoch, current_revision));
+		}
+	}
+
+	void WorkerLoop() {
+		for (;;) {
+			RenderJob job;
+			agi::AudioProvider *provider = nullptr;
+			uint64_t current_epoch = 0;
+			uint64_t current_revision = 0;
+			bool run = false;
+			{
+				std::unique_lock<std::mutex> lock(render_mutex);
+				render_cv.wait(lock, [this] { return stopping || !render_queue.empty(); });
+				if (stopping) return;
+				job = std::move(render_queue.front());
+				render_queue.pop_front();
+				provider = worker_provider;
+				current_epoch = epoch;
+				current_revision = render_revision;
+				if (provider && job.epoch == current_epoch && job.render_revision == current_revision) {
+					worker_busy = true;
+					run = true;
+				}
+			}
+			RawReply reply;
+			if (!run) {
+				reply = MakeEmptyRenderReply(provider != nullptr, current_epoch, current_revision);
+			}
+			else {
+				try {
+					if (job.next_renderer) {
+						renderer.SetCacheMaxSize(job.cache_max_bytes);
+						renderer.SetRenderer(job.next_renderer.get());
+						bitmap_provider = std::move(job.next_renderer);
+					}
+					renderer.SetHeight(job.height);
+					renderer.SetMillisecondsPerPixel(static_cast<double>(job.span) / job.width);
+					renderer.SetAmplitudeScale(job.gain / 100.f);
+					int const first_pixel = static_cast<int>(static_cast<int64_t>(job.start) * job.width / job.span);
+					AudioCanvas canvas;
+					canvas.Reset(job.width, job.height);
+					renderer.Render(canvas, first_pixel, AudioStyle_Normal);
+					std::vector<unsigned char> pixels(canvas.Data(), canvas.Data() + canvas.Size());
+					json::Object result;
+					result["ok"] = true;
+					result["loaded"] = true;
+					result["epoch"] = static_cast<int64_t>(job.epoch);
+					result["render_revision"] = static_cast<int64_t>(job.render_revision);
+					result["width"] = static_cast<int64_t>(job.width);
+					result["height"] = static_cast<int64_t>(job.height);
+					result["pixel_format"] = std::string("bgra8");
+					result["byte_length"] = static_cast<int64_t>(pixels.size());
+					result["view_start"] = first_pixel * static_cast<double>(job.span) / job.width;
+					result["span"] = job.span;
+					reply = {encode(result), std::move(pixels)};
+				}
+				catch (...) {
+					reply = MakeEmptyRenderReply(false, current_epoch, current_revision);
+				}
+				{
+					std::lock_guard<std::mutex> lock(render_mutex);
+					worker_busy = false;
+				}
+				idle_cv.notify_all();
+			}
+			EventLoop::Current().Post([done = std::move(job.done), reply = std::move(reply)]() mutable {
+				if (done) done(std::move(reply));
+			});
+		}
 	}
 
 	void SetGain(int value) {
@@ -114,6 +268,7 @@ struct Audio::Impl {
 		result["render_revision"] = static_cast<int64_t>(render_revision);
 		result["snap_distance"] = OPT_GET("Audio/Snap/Distance")->GetInt();
 		result["drag_sensitivity"] = OPT_GET("Audio/Start Drag Sensitivity")->GetInt();
+		result["drag_timing"] = OPT_GET("Audio/Drag Timing")->GetBool();
 		result["lock_scroll"] = OPT_GET("Audio/Lock Scroll on Cursor")->GetBool();
 		result["auto_focus"] = OPT_GET("Audio/Auto/Focus")->GetBool();
 		result["cursor_time"] = OPT_GET("Audio/Display/Draw/Cursor Time")->GetBool();
@@ -184,8 +339,11 @@ struct Audio::Impl {
 		return result;
 	}
 
-	void SetMode(std::string const& next_mode) {
-		if (mode == next_mode) return;
+	std::unique_ptr<AudioRendererCanvasProvider> BuildRendererIfChanged(std::string const& next_mode, size_t &cache_max_bytes) {
+		if (next_mode != "spectrum" && next_mode != "waveform")
+			throw std::invalid_argument("audio mode must be waveform or spectrum");
+		if (configured_mode == next_mode && configured_revision == render_revision)
+			return nullptr;
 		std::unique_ptr<AudioRendererCanvasProvider> next;
 		if (next_mode == "spectrum") {
 			auto spectrum = std::make_unique<AudioSpectrumRenderer>(OPT_GET("Colour/Audio Display/Spectrum")->GetString());
@@ -197,55 +355,45 @@ struct Audio::Impl {
 			spectrum->set_reference_frequency_position(curves[std::clamp<int>(OPT_GET("Audio/Renderer/Spectrum/FreqCurve")->GetInt(), 0, 4)]);
 			next = std::move(spectrum);
 		}
-		else if (next_mode == "waveform")
+		else {
 			next = std::make_unique<AudioWaveformRenderer>(OPT_GET("Colour/Audio Display/Waveform")->GetString());
-		else throw std::invalid_argument("audio mode must be waveform or spectrum");
-		renderer.SetCacheMaxSize(static_cast<size_t>(std::clamp<int64_t>(OPT_GET("Audio/Renderer/Spectrum/Memory Max")->GetInt(), 2, 1024)) * 1024 * 1024);
-		renderer.SetRenderer(next.get());
-		bitmap_provider = std::move(next);
-		mode = next_mode;
+		}
+		cache_max_bytes = static_cast<size_t>(std::clamp<int64_t>(OPT_GET("Audio/Renderer/Spectrum/Memory Max")->GetInt(), 2, 1024)) * 1024 * 1024;
+		configured_mode = next_mode;
+		configured_revision = render_revision;
+		return next;
 	}
 };
 
 Audio::Audio(agi::Context *context) : impl(std::make_unique<Impl>(context)) { }
 Audio::~Audio() = default;
 
+uint64_t Audio::Epoch() const { return impl->epoch; }
+uint64_t Audio::RenderRevision() const { return impl->render_revision; }
 std::string Audio::Snapshot() { return encode(impl->State()); }
 
-RawReply Audio::Render(json::Object const& request) {
-	auto result = impl->State();
-	result["ok"] = true;
+void Audio::RenderAsync(json::Object const& request, std::function<void(RawReply)> done) {
 	auto provider = impl->context->project->AudioProvider();
 	if (!provider) {
-		result["width"] = static_cast<int64_t>(0);
-		result["height"] = static_cast<int64_t>(0);
-		result["pixel_format"] = std::string("bgra8");
-		result["byte_length"] = static_cast<int64_t>(0);
-		result["view_start"] = 0.0;
-		result["span"] = static_cast<int64_t>(0);
-		return {encode(result), {}};
+		if (done) done(Impl::MakeEmptyRenderReply(false, impl->epoch, impl->render_revision));
+		return;
 	}
-	int const width = integer(request, "width", 16, 2048);
-	int const height = integer(request, "height", 64, 512);
-	int const start = integer(request, "start", 0, std::numeric_limits<int>::max() - 1);
-	int const span = integer(request, "span", 100, 600000);
-	int const gain = integer(request, "gain", 10, 1000);
-	impl->SetMode(static_cast<std::string const&>(request.at("mode")));
-	impl->renderer.SetHeight(height);
-	impl->renderer.SetMillisecondsPerPixel(static_cast<double>(span) / width);
-	impl->renderer.SetAmplitudeScale(gain / 100.f);
-	int const first_pixel = static_cast<int>(static_cast<int64_t>(start) * width / span);
-	AudioCanvas canvas;
-	canvas.Reset(width, height);
-	impl->renderer.Render(canvas, first_pixel, AudioStyle_Normal);
-	std::vector<unsigned char> pixels(canvas.Data(), canvas.Data() + canvas.Size());
-	result["width"] = static_cast<int64_t>(width);
-	result["height"] = static_cast<int64_t>(height);
-	result["pixel_format"] = std::string("bgra8");
-	result["byte_length"] = static_cast<int64_t>(pixels.size());
-	result["view_start"] = first_pixel * static_cast<double>(span) / width;
-	result["span"] = span;
-	return {encode(result), std::move(pixels)};
+	Impl::RenderJob job;
+	job.width = integer(request, "width", 16, 2048);
+	job.height = integer(request, "height", 64, 512);
+	job.start = integer(request, "start", 0, std::numeric_limits<int>::max() - 1);
+	job.span = integer(request, "span", 100, 600000);
+	job.gain = integer(request, "gain", 10, 1000);
+	std::string const& requested_mode = static_cast<std::string const&>(request.at("mode"));
+	job.next_renderer = impl->BuildRendererIfChanged(requested_mode, job.cache_max_bytes);
+	job.done = std::move(done);
+	{
+		std::lock_guard<std::mutex> lock(impl->render_mutex);
+		job.epoch = impl->epoch;
+		job.render_revision = impl->render_revision;
+		impl->render_queue.push_back(std::move(job));
+	}
+	impl->render_cv.notify_one();
 }
 
 std::string Audio::Interact(json::Object const& request) {

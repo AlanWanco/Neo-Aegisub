@@ -10,8 +10,9 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenuItem},
 };
 use gpui_kit::{
-    Bounds, Context, Entity, IntoElement, MouseButton, ObjectFit, Pixels, Render, RenderImage,
-    Styled, StyledImage, Window, canvas, div, fill, img, point, prelude::*, px, relative, rgb, size,
+    Bounds, ContentMask, Context, Entity, IntoElement, MouseButton, ObjectFit, Pixels, Render,
+    RenderImage, Styled, StyledImage, Window, canvas, div, fill, img, point, prelude::*, px,
+    relative, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use serde::Deserialize;
@@ -45,6 +46,8 @@ pub struct AudioState {
     pub snap_distance: i64,
     #[serde(default)]
     pub drag_sensitivity: i64,
+    #[serde(default = "default_drag_timing")]
+    pub drag_timing: bool,
     #[serde(default)]
     pub lock_scroll: bool,
     #[serde(default)]
@@ -122,6 +125,10 @@ pub struct AudioMarker {
 
 fn default_marker_width() -> i32 {
     2
+}
+
+fn default_drag_timing() -> bool {
+    true
 }
 
 impl AudioMarker {
@@ -292,36 +299,323 @@ impl PlaybackClock {
     }
 }
 
-/// Mounted beside the cached workspace, so cursor frames cannot invalidate its
-/// layout. Bounds are measured by the waveform canvas in window coordinates.
+/// Pending mouse-down gesture queued while a previous audio RPC is in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioDragDown {
+    pub ms: i64,
+    pub right: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub snap_inverted: bool,
+}
+
+/// Local preview state mirroring `AudioTimingControllerDialogue` so clicks and
+/// drags update the audio boundary on the very first frame without waiting for
+/// the bridge round-trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimisticDrag {
+    /// Dragging one boundary while the opposite boundary remains anchored.
+    Anchor { anchor: i64 },
+    /// Left-clicked away from both markers with `Audio/Drag Timing` enabled:
+    /// the click jumps the start marker, and dragging creates a fresh range
+    /// anchored at `down_ms`.
+    StartThenFresh { down_ms: i64 },
+    /// Alt-drag shifts both boundaries together by `ms - origin_ms`.
+    Shift {
+        origin_ms: i64,
+        origin_start: i64,
+        origin_end: i64,
+        duration: i64,
+    },
+}
+
+impl OptimisticDrag {
+    pub fn begin(
+        down: AudioDragDown,
+        current_start: i64,
+        current_end: i64,
+        sensitivity: i64,
+        duration: i64,
+        drag_timing: bool,
+        karaoke: bool,
+    ) -> Option<(Self, (i64, i64))> {
+        if karaoke {
+            return None;
+        }
+        let duration = duration.max(0);
+        let ms = down.ms.clamp(0, duration);
+        if down.right {
+            return Some((
+                Self::Anchor {
+                    anchor: current_start,
+                },
+                (current_start.min(ms), current_start.max(ms)),
+            ));
+        }
+        if down.alt {
+            return Some((
+                Self::Shift {
+                    origin_ms: ms,
+                    origin_start: current_start,
+                    origin_end: current_end,
+                    duration,
+                },
+                (current_start, current_end),
+            ));
+        }
+        let dist_l = (current_start - ms).abs();
+        let dist_r = (current_end - ms).abs();
+        if dist_l > sensitivity && dist_r > sensitivity {
+            let preview = (ms.min(current_end), ms.max(current_end));
+            let drag = if drag_timing {
+                Self::StartThenFresh { down_ms: ms }
+            } else {
+                Self::Anchor {
+                    anchor: current_end,
+                }
+            };
+            return Some((drag, preview));
+        }
+        if dist_l <= dist_r {
+            Some((
+                Self::Anchor {
+                    anchor: current_end,
+                },
+                (ms.min(current_end), ms.max(current_end)),
+            ))
+        } else {
+            Some((
+                Self::Anchor {
+                    anchor: current_start,
+                },
+                (current_start, current_end),
+            ))
+        }
+    }
+
+    pub fn moved(self, ms: i64) -> (i64, i64) {
+        match self {
+            Self::Anchor { anchor } => (anchor.min(ms), anchor.max(ms)),
+            Self::StartThenFresh { down_ms } => (down_ms.min(ms), down_ms.max(ms)),
+            Self::Shift {
+                origin_ms,
+                origin_start,
+                origin_end,
+                duration,
+            } => {
+                let delta = ms - origin_ms;
+                let start = (origin_start + delta).clamp(0, duration.max(0));
+                let end = (origin_end + delta).clamp(0, duration.max(0));
+                (start.min(end), start.max(end))
+            }
+        }
+    }
+}
+
+/// Mounted beside the cached workspace, so playback cursor ticks, hover pointer
+/// movement, and active boundary drags never invalidate the workspace subtree.
+/// Bounds are measured by the waveform canvas in window coordinates.
 pub struct AudioCursor {
     clock: PlaybackClock,
     bounds: Rc<RefCell<Bounds<Pixels>>>,
     visible: bool,
+    loaded: bool,
     view_start: i64,
     span: i64,
+    duration: i64,
     ink: gpui_kit::Hsla,
+    start_color: gpui_kit::Hsla,
+    end_color: gpui_kit::Hsla,
+    boundary_width: f32,
+    selection: Option<(i64, i64)>,
+    drag_preview: Option<(i64, i64)>,
+    dragging: bool,
+    hover_x: Option<Pixels>,
+    cursor_time: bool,
 }
 
 impl Render for AudioCursor {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let active = self.visible && self.clock.playing;
-        if active { window.request_animation_frame(); }
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return div().into_any_element();
+        }
+        let active_play = self.clock.playing;
+        if active_play {
+            window.request_animation_frame();
+        }
         let position = self.clock.position_at(Instant::now());
         let bounds = self.bounds.clone();
-        let (view_start, span, ink) = (self.view_start, self.span.max(1), self.ink);
-        canvas(|_, _, _| {}, move |_, _, window, _| {
-            let region = *bounds.borrow();
-            if active && region.size.width > px(0.) && region.size.height > px(0.) {
-                let fraction = ((position - view_start) as f32 / span as f32).clamp(0., 1.);
-                let x = (f32::from(region.size.width) * fraction)
-                    .min((f32::from(region.size.width) - 2.).max(0.));
-                window.paint_quad(fill(Bounds::new(
-                    point(region.left() + px(x), region.top()),
-                    size(px(2.), region.size.height),
-                ), ink));
-            }
-        }).absolute().inset_0()
+        let loaded = self.loaded;
+        let view_start = self.view_start;
+        let span = self.span.max(1);
+        let ink = self.ink;
+        let start_color = self.start_color;
+        let end_color = self.end_color;
+        let boundary_width = self.boundary_width.max(1.);
+        let selection = self.drag_preview.or(self.selection);
+        let dragging = self.dragging;
+        let hover_x = self.hover_x;
+        let overlay_canvas = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let region = *bounds.borrow();
+                let width = f32::from(region.size.width);
+                let height = f32::from(region.size.height);
+                if width <= 0. || height <= 0. {
+                    return;
+                }
+                window.with_content_mask(Some(ContentMask { bounds: region }), |window| {
+                    if loaded {
+                        if let Some((sel_start, sel_end)) = selection {
+                            if sel_end >= sel_start
+                                && sel_end >= view_start
+                                && sel_start <= view_start + span
+                            {
+                                let x_start = (sel_start - view_start) as f32 / span as f32 * width;
+                                let x_end = (sel_end - view_start) as f32 / span as f32 * width;
+                                let fill_left = x_start.clamp(0., width);
+                                let fill_right = x_end.clamp(0., width);
+                                if fill_right > fill_left {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(region.left() + px(fill_left), region.top()),
+                                            size(px(fill_right - fill_left), region.size.height),
+                                        ),
+                                        gpui_kit::rgba(0x65b8ff3d),
+                                    ));
+                                }
+                                let border_ink = gpui_kit::rgba(0x101418cc);
+                                // Start boundary line and grab handle.
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(region.left() + px(x_start), region.top()),
+                                        size(px(boundary_width), region.size.height),
+                                    ),
+                                    start_color,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            region.left() + px(x_start - 3.),
+                                            region.top() + px(2.),
+                                        ),
+                                        size(px(9.), px(11.)),
+                                    ),
+                                    border_ink,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            region.left() + px(x_start - 2.),
+                                            region.top() + px(3.),
+                                        ),
+                                        size(px(7.), px(9.)),
+                                    ),
+                                    start_color,
+                                ));
+                                // End boundary line and grab handle.
+                                let end_line_x = (x_end - boundary_width).max(x_start);
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(region.left() + px(end_line_x), region.top()),
+                                        size(px(boundary_width), region.size.height),
+                                    ),
+                                    end_color,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            region.left() + px(x_end - 6.),
+                                            region.top() + px(2.),
+                                        ),
+                                        size(px(9.), px(11.)),
+                                    ),
+                                    border_ink,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            region.left() + px(x_end - 5.),
+                                            region.top() + px(3.),
+                                        ),
+                                        size(px(7.), px(9.)),
+                                    ),
+                                    end_color,
+                                ));
+                            }
+                        }
+                        if !dragging {
+                            if let Some(hover_x) = hover_x {
+                                let x = f32::from(hover_x - region.left()).clamp(0., width);
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(
+                                            region.left() + px(x.min((width - 1.).max(0.))),
+                                            region.top(),
+                                        ),
+                                        size(px(1.), region.size.height),
+                                    ),
+                                    rgb(0xffffff),
+                                ));
+                            }
+                        }
+                    }
+                    if active_play {
+                        let fraction = ((position - view_start) as f32 / span as f32).clamp(0., 1.);
+                        let x = (width * fraction).min((width - 2.).max(0.));
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(region.left() + px(x), region.top()),
+                                size(px(2.), region.size.height),
+                            ),
+                            ink,
+                        ));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+        let time_badge = if self.loaded && !self.dragging && self.cursor_time {
+            self.hover_x.and_then(|hover_x| {
+                let region = *self.bounds.borrow();
+                let width = f32::from(region.size.width);
+                if width <= 0. || region.size.height <= px(0.) {
+                    return None;
+                }
+                let x = f32::from(hover_x - region.left()).clamp(0., width);
+                let ms = (self.view_start + (span as f32 * (x / width)).round() as i64)
+                    .clamp(0, self.duration.max(0));
+                let text = format_time(ms);
+                let label_width = (text.len() as f32 * 7. + 8.).min(width);
+                Some(
+                    div()
+                        .absolute()
+                        .top(region.top() + px(2.))
+                        .left(
+                            region.left()
+                                + px((x - label_width / 2.).clamp(0., (width - label_width).max(0.))),
+                        )
+                        .w(px(label_width))
+                        .text_center()
+                        .whitespace_nowrap()
+                        .font_family(Theme::global(cx).mono_font_family.clone())
+                        .text_size(px(11.))
+                        .text_color(rgb(0xffffff))
+                        .bg(gpui_kit::rgba(0x101519e6))
+                        .rounded(px(3.))
+                        .child(text),
+                )
+            })
+        } else {
+            None
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .child(overlay_canvas)
+            .children(time_badge)
+            .into_any_element()
     }
 }
 
@@ -344,14 +638,22 @@ pub struct AudioPanel {
     pub bounds: Rc<RefCell<Bounds<Pixels>>>,
     cursor: Option<Entity<AudioCursor>>,
     pub gesture: Option<u64>,
-    pub dragging: bool,
+    /// Local pointer button is currently pressed inside the audio graph.
+    pub pointer_down: bool,
+    /// A `down` / `drag` / `up` bridge request is currently in flight.
+    pub drag_inflight: bool,
+    /// Latest mouse-down waiting for the in-flight gesture RPC to settle so
+    /// rapid clicks are never dropped.
+    pub queued_down: Option<AudioDragDown>,
+    /// Latest drag timestamp waiting to be flushed to the host.
     pub pending_ms: Option<i64>,
-    pub drag_loading: bool,
     pub finish_drag: bool,
     pub drag_button: Option<MouseButton>,
     pub drag_moved: bool,
     pub drag_origin_x: Pixels,
     pub snap_inverted: bool,
+    pub optimistic: Option<OptimisticDrag>,
+    pub drag_preview: Option<(i64, i64)>,
     pub pan_drag: Option<PanDrag>,
     hover_x: Option<Pixels>,
     /// Track size (width, height) the last refresh ran for, so a resize triggers one.
@@ -372,14 +674,17 @@ impl AudioPanel {
             bounds: Rc::new(RefCell::new(Bounds::default())),
             cursor: None,
             gesture: None,
-            dragging: false,
+            pointer_down: false,
+            drag_inflight: false,
+            queued_down: None,
             pending_ms: None,
-            drag_loading: false,
             finish_drag: false,
             drag_button: None,
             drag_moved: false,
             drag_origin_x: px(0.),
             snap_inverted: false,
+            optimistic: None,
+            drag_preview: None,
             pan_drag: None,
             hover_x: None,
             last_track: (0., 0.),
@@ -390,13 +695,39 @@ impl AudioPanel {
         let mut panel = Self::new();
         let bounds = panel.bounds.clone();
         panel.cursor = Some(cx.new(|_| AudioCursor {
-            clock: PlaybackClock::new(Instant::now()), bounds, visible: false,
-            view_start: panel.view_start, span: panel.span, ink: rgb(0xffffff).into(),
+            clock: PlaybackClock::new(Instant::now()),
+            bounds,
+            visible: false,
+            loaded: false,
+            view_start: panel.view_start,
+            span: panel.span,
+            duration: 0,
+            ink: rgb(0xffffff).into(),
+            start_color: rgb(0x7ec2ff).into(),
+            end_color: rgb(0x7ec2ff).into(),
+            boundary_width: 2.,
+            selection: None,
+            drag_preview: None,
+            dragging: false,
+            hover_x: None,
+            cursor_time: false,
         }));
         panel
     }
 
-    pub fn cursor(&self) -> Option<Entity<AudioCursor>> { self.cursor.clone() }
+    pub fn cursor(&self) -> Option<Entity<AudioCursor>> {
+        self.cursor.clone()
+    }
+
+    pub fn is_dragging_or_pending(&self) -> bool {
+        self.pointer_down || self.drag_inflight || self.queued_down.is_some()
+    }
+
+    /// Current effective selection range, preferring the optimistic drag
+    /// preview so rapid back-to-back clicks chain smoothly before host replies.
+    pub fn effective_selection(&self, state: &AudioState) -> (i64, i64) {
+        self.drag_preview.unwrap_or((state.start, state.end))
+    }
 
     pub fn set_cursor_visible(&self, visible: bool, cx: &mut Context<Workspace>) {
         if let Some(cursor) = &self.cursor {
@@ -409,12 +740,140 @@ impl AudioPanel {
         }
     }
 
+    pub fn set_hover_x(&mut self, hover_x: Option<Pixels>, cx: &mut Context<Workspace>) {
+        if self.hover_x == hover_x {
+            return;
+        }
+        self.hover_x = hover_x;
+        if let Some(cursor) = &self.cursor {
+            cursor.update(cx, |cursor, cx| {
+                if cursor.hover_x != hover_x {
+                    cursor.hover_x = hover_x;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub fn set_drag_overlay(
+        &mut self,
+        dragging: bool,
+        preview: Option<(i64, i64)>,
+        cx: &mut Context<Workspace>,
+    ) {
+        self.drag_preview = preview;
+        if let Some(cursor) = &self.cursor {
+            cursor.update(cx, |cursor, cx| {
+                if cursor.dragging != dragging || cursor.drag_preview != preview {
+                    cursor.dragging = dragging;
+                    cursor.drag_preview = preview;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub fn clear_drag_state(&mut self, cx: &mut Context<Workspace>) {
+        self.pointer_down = false;
+        self.drag_inflight = false;
+        self.queued_down = None;
+        self.pending_ms = None;
+        self.finish_drag = false;
+        self.drag_button = None;
+        self.drag_moved = false;
+        self.gesture = None;
+        self.optimistic = None;
+        self.set_drag_overlay(false, None, cx);
+    }
+
+    pub fn sync_viewport(&self, cx: &mut Context<Workspace>) {
+        if let Some(cursor) = &self.cursor {
+            cursor.update(cx, |cursor, cx| {
+                if cursor.view_start != self.view_start || cursor.span != self.span {
+                    cursor.view_start = self.view_start;
+                    cursor.span = self.span;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     pub fn sync_playback(&self, state: &AudioState, cx: &mut Context<Workspace>) {
         if let Some(cursor) = &self.cursor {
             cursor.update(cx, |cursor, cx| {
                 let was_playing = cursor.clock.playing;
+                let selection = if state.loaded {
+                    Some((state.start, state.end))
+                } else {
+                    None
+                };
                 cursor.clock.sync(state, Instant::now());
-                if was_playing != cursor.clock.playing { cx.notify(); }
+                let changed = was_playing != cursor.clock.playing
+                    || cursor.loaded != state.loaded
+                    || cursor.duration != state.duration
+                    || cursor.selection != selection
+                    || cursor.cursor_time != state.cursor_time
+                    || cursor.view_start != self.view_start
+                    || cursor.span != self.span;
+                if changed {
+                    cursor.loaded = state.loaded;
+                    cursor.duration = state.duration;
+                    cursor.selection = selection;
+                    cursor.cursor_time = state.cursor_time;
+                    cursor.view_start = self.view_start;
+                    cursor.span = self.span;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn sync_overlay(
+        &self,
+        state: &AudioState,
+        appearance: &crate::Appearance,
+        cx: &mut Context<Workspace>,
+    ) {
+        if let Some(cursor) = &self.cursor {
+            cursor.update(cx, |cursor, cx| {
+                let ink = appearance.color("Colour/Audio Display/Play Cursor", rgb(0xffffff).into());
+                let start_color = appearance.color(
+                    "Colour/Audio Display/Line boundary Start",
+                    rgb(0x7ec2ff).into(),
+                );
+                let end_color = appearance.color(
+                    "Colour/Audio Display/Line boundary End",
+                    rgb(0x7ec2ff).into(),
+                );
+                let boundary_width = state.boundary_width.max(1) as f32;
+                let selection = if state.loaded {
+                    Some((state.start, state.end))
+                } else {
+                    None
+                };
+                if cursor.view_start != self.view_start
+                    || cursor.span != self.span
+                    || cursor.loaded != state.loaded
+                    || cursor.duration != state.duration
+                    || cursor.ink != ink
+                    || cursor.start_color != start_color
+                    || cursor.end_color != end_color
+                    || (cursor.boundary_width - boundary_width).abs() > f32::EPSILON
+                    || cursor.selection != selection
+                    || cursor.cursor_time != state.cursor_time
+                {
+                    cursor.view_start = self.view_start;
+                    cursor.span = self.span;
+                    cursor.loaded = state.loaded;
+                    cursor.duration = state.duration;
+                    cursor.ink = ink;
+                    cursor.start_color = start_color;
+                    cursor.end_color = end_color;
+                    cursor.boundary_width = boundary_width;
+                    cursor.selection = selection;
+                    cursor.cursor_time = state.cursor_time;
+                    cx.notify();
+                }
             });
         }
     }
@@ -712,7 +1171,7 @@ impl AudioPanel {
         controls = controls.child(crate::page::with_tooltip(
             crate::page::toggle_chip(cx, "audio-snap", "吸附", state.snap, false).on_click(
                 cx.listener(|view, _, _, cx| {
-                    view.invoke(
+                    view.audio_action_fast(
                         json!({"op":"audio_action", "action":"snap", "enabled":!view.snapshot.audio.snap}),
                         cx,
                     )
@@ -837,17 +1296,7 @@ impl AudioPanel {
                 .size_full(),
             );
         let width = f32::from(self.bounds.borrow().size.width).max(1.);
-        if let Some(cursor) = &self.cursor {
-            cursor.update(cx, |cursor, cx| {
-                let ink = appearance.color("Colour/Audio Display/Play Cursor", rgb(0xffffff).into());
-                if cursor.view_start != self.view_start || cursor.span != self.span || cursor.ink != ink {
-                    cursor.view_start = self.view_start;
-                    cursor.span = self.span;
-                    cursor.ink = ink;
-                    cx.notify();
-                }
-            });
-        }
+        self.sync_overlay(state, appearance, cx);
         // The container's measured height is what the host was asked to render
         // for, so slices are matched against it rather than against the height
         // the layout requested: flex compression can make the two differ, and
@@ -984,108 +1433,13 @@ impl AudioPanel {
             }
             graph = graph.child(line);
         }
-        let left = ((state.start - self.view_start) as f32 / self.span as f32).clamp(0., 1.);
-        let right = ((state.end - self.view_start) as f32 / self.span as f32).clamp(0., 1.);
-        if state.loaded && right >= left {
-            let start_color = appearance.color(
-                "Colour/Audio Display/Line boundary Start",
-                rgb(0x7ec2ff).into(),
-            );
-            let end_color = appearance.color(
-                "Colour/Audio Display/Line boundary End",
-                rgb(0x7ec2ff).into(),
-            );
-            // Only the active line's two boundaries can be dragged, so the grab
-            // handles sit on them; every other marker stays a plain line.
-            graph = graph.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(width * left))
-                    .w(px(width * (right - left)))
-                    .bg(gpui_kit::rgba(0x65b8ff3d))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(state.boundary_width.max(1) as f32))
-                            .bg(start_color),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(state.boundary_width.max(1) as f32))
-                            .bg(end_color),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .left(px(-3.))
-                            .w(px(9.))
-                            .h(px(11.))
-                            .rounded(px(2.))
-                            .border_1()
-                            .border_color(gpui_kit::rgba(0x101418cc))
-                            .bg(start_color),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .right(px(-3.))
-                            .w(px(9.))
-                            .h(px(11.))
-                            .rounded(px(2.))
-                            .border_1()
-                            .border_color(gpui_kit::rgba(0x101418cc))
-                            .bg(end_color),
-                    ),
-            );
-        }
-        if state.loaded && !self.dragging {
-            if let Some(hover_x) = self.hover_x {
-                let x = f32::from(hover_x - self.bounds.borrow().left()).clamp(0., width);
-                graph = graph.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(x.min((width - 1.).max(0.))))
-                        .w(px(1.))
-                        .bg(rgb(0xffffff)),
-                );
-                if state.cursor_time {
-                    let text = format_time(self.time_at(hover_x, state));
-                    let label_width = (text.len() as f32 * 7. + 8.).min(width);
-                    graph = graph.child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .left(px((x - label_width / 2.).clamp(0., width - label_width)))
-                            .w(px(label_width))
-                            .text_center()
-                            .whitespace_nowrap()
-                            .font_family(Theme::global(cx).mono_font_family.clone())
-                            .text_size(px(11.))
-                            .text_color(rgb(0xffffff))
-                            .bg(gpui_kit::rgba(0x101519e6))
-                            .rounded(px(3.))
-                            .child(text),
-                    );
-                }
-            }
-        }
+        // Active selection band/handles and the hover crosshair live on
+        // `AudioCursor` above the cached workspace, so moving the mouse or
+        // dragging boundaries never invalidates `Workspace::render`.
         let graph = graph
             .on_scroll_wheel(
                 cx.listener(|view, event: &gpui_kit::ScrollWheelEvent, _, cx| {
-                    if !view.snapshot.audio.loaded || view.audio.dragging {
+                    if !view.snapshot.audio.loaded || view.audio.pointer_down {
                         return;
                     }
                     let bounds = *view.audio.bounds.borrow();
@@ -1098,6 +1452,7 @@ impl AudioPanel {
                         fraction,
                         view.snapshot.audio.duration,
                     );
+                    view.audio.sync_viewport(cx);
                     view.refresh_audio(cx);
                     cx.notify();
                 }),
@@ -1106,89 +1461,85 @@ impl AudioPanel {
                 if *hovered && view.snapshot.audio.loaded && view.snapshot.audio.auto_focus {
                     view.claim_key_focus(crate::KeyFocus::Audio, window, cx);
                 }
-                if !*hovered && view.audio.hover_x.take().is_some() {
-                    cx.notify();
+                if !*hovered {
+                    view.audio.set_hover_x(None, cx);
                 }
             }))
             .on_any_mouse_down(
                 cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, cx| {
                     if !view.snapshot.audio.loaded
-                        || view.audio.drag_loading
                         || !matches!(event.button, MouseButton::Left | MouseButton::Right)
                     {
                         return;
                     }
+                    let focus_changed = view.key_focus != crate::KeyFocus::Audio;
                     view.key_focus = crate::KeyFocus::Audio;
-                    view.audio.hover_x = None;
                     view.focus_handle.focus(window, cx);
-                    let ms = view.audio.time_at(event.position.x, &view.snapshot.audio);
-                    view.audio.snap_inverted = event.modifiers.shift;
+                    view.audio.set_hover_x(None, cx);
                     view.audio.drag_button = Some(event.button);
                     view.audio.drag_origin_x = event.position.x;
+                    let ms = view.audio.time_at(event.position.x, &view.snapshot.audio);
                     view.begin_audio_drag(
-                        ms,
-                        event.button == MouseButton::Right,
-                        event.modifiers.control || event.modifiers.platform,
-                        event.modifiers.alt,
+                        AudioDragDown {
+                            ms,
+                            right: event.button == MouseButton::Right,
+                            control: event.modifiers.control || event.modifiers.platform,
+                            alt: event.modifiers.alt,
+                            snap_inverted: event.modifiers.shift,
+                        },
                         cx,
                     );
+                    if focus_changed {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_move(
                 cx.listener(|view, event: &gpui_kit::MouseMoveEvent, _, cx| {
-                    if view.snapshot.audio.loaded {
-                        view.audio.hover_x = Some(event.position.x);
-                        cx.notify();
-                    }
-                    if !view.audio.dragging || event.pressed_button != view.audio.drag_button {
+                    if !view.snapshot.audio.loaded {
                         return;
                     }
-                    if !view.audio.drag_moved
-                        && f32::from(event.position.x - view.audio.drag_origin_x).abs() < 3.
-                    {
+                    if !view.audio.pointer_down {
+                        view.audio.set_hover_x(Some(event.position.x), cx);
                         return;
                     }
-                    view.audio.drag_moved = true;
-                    view.audio.snap_inverted = event.modifiers.shift;
-                    view.audio.pending_ms =
-                        Some(view.audio.time_at(event.position.x, &view.snapshot.audio));
-                    view.flush_audio_drag(cx);
+                    if event.pressed_button != view.audio.drag_button {
+                        if let Some(button) = view.audio.drag_button {
+                            view.end_audio_drag(
+                                button,
+                                event.position.x,
+                                event.modifiers.shift,
+                                cx,
+                            );
+                        }
+                        return;
+                    }
+                    view.move_audio_drag(event.position.x, event.modifiers.shift, cx);
                 }),
             )
             .capture_any_mouse_up(cx.listener(|view, event: &gpui_kit::MouseUpEvent, _, cx| {
-                if !view.audio.dragging || Some(event.button) != view.audio.drag_button {
-                    return;
-                }
-                view.audio.snap_inverted = event.modifiers.shift;
-                view.audio.pending_ms =
-                    Some(view.audio.time_at(event.position.x, &view.snapshot.audio));
-                view.audio.finish_drag = true;
-                view.flush_audio_drag(cx);
+                view.end_audio_drag(event.button, event.position.x, event.modifiers.shift, cx);
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, event: &gpui_kit::MouseUpEvent, _, cx| {
-                    if !view.audio.dragging || view.audio.drag_button != Some(MouseButton::Left) {
-                        return;
-                    }
-                    view.audio.snap_inverted = event.modifiers.shift;
-                    view.audio.pending_ms =
-                        Some(view.audio.time_at(event.position.x, &view.snapshot.audio));
-                    view.audio.finish_drag = true;
-                    view.flush_audio_drag(cx);
+                    view.end_audio_drag(
+                        MouseButton::Left,
+                        event.position.x,
+                        event.modifiers.shift,
+                        cx,
+                    );
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Right,
                 cx.listener(|view, event: &gpui_kit::MouseUpEvent, _, cx| {
-                    if !view.audio.dragging || view.audio.drag_button != Some(MouseButton::Right) {
-                        return;
-                    }
-                    view.audio.snap_inverted = event.modifiers.shift;
-                    view.audio.pending_ms =
-                        Some(view.audio.time_at(event.position.x, &view.snapshot.audio));
-                    view.audio.finish_drag = true;
-                    view.flush_audio_drag(cx);
+                    view.end_audio_drag(
+                        MouseButton::Right,
+                        event.position.x,
+                        event.modifiers.shift,
+                        cx,
+                    );
                 }),
             );
         let p = Theme::global(cx);
@@ -1217,7 +1568,7 @@ impl AudioPanel {
                     .tooltip("点击切换播放倍速")
                     .ghost()
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.invoke(
+                        view.audio_action_fast(
                             json!({"op":"audio_action", "action":"rate", "value":(next.1 * 100.).round() as i64}),
                             cx,
                         )
@@ -1243,7 +1594,7 @@ impl AudioPanel {
                     .disabled(!state.loaded || state.linked)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let volume = (view.snapshot.audio.volume - 10).clamp(0, 1000);
-                        view.invoke(
+                        view.audio_action_fast(
                             json!({"op":"audio_action", "action":"volume", "value":volume}),
                             cx,
                         );
@@ -1274,7 +1625,7 @@ impl AudioPanel {
                     .disabled(!state.loaded || state.linked)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let volume = (view.snapshot.audio.volume + 10).clamp(0, 1000);
-                        view.invoke(
+                        view.audio_action_fast(
                             json!({"op":"audio_action", "action":"volume", "value":volume}),
                             cx,
                         );
@@ -1492,6 +1843,7 @@ impl AudioPanel {
                         // cheap and lands in its own stretch of time, so the
                         // waveform fills in behind the pointer instead of
                         // waiting for the gesture to end.
+                        view.audio.sync_viewport(cx);
                         view.refresh_audio(cx);
                         cx.notify();
                     }),
@@ -1569,6 +1921,7 @@ impl AudioPanel {
                             origin_start: start,
                             shaft,
                         });
+                        view.audio.sync_viewport(cx);
                         view.refresh_audio(cx);
                         cx.notify();
                     }),
@@ -1590,6 +1943,7 @@ impl AudioPanel {
                         // cheap and lands in its own stretch of time, so the
                         // waveform fills in behind the thumb instead of waiting
                         // for the gesture to end.
+                        view.audio.sync_viewport(cx);
                         view.refresh_audio(cx);
                         cx.notify();
                     }),
@@ -1729,7 +2083,7 @@ impl AudioPanel {
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let gain = (view.snapshot.audio.gain / 2).max(10);
-                        view.invoke(json!({"op":"audio_action", "action":"gain", "value":gain}), cx);
+                        view.audio_action_fast(json!({"op":"audio_action", "action":"gain", "value":gain}), cx);
                     })),
             )
             .child(crate::page::with_tooltip(
@@ -1759,7 +2113,7 @@ impl AudioPanel {
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let gain = (view.snapshot.audio.gain * 2).min(1000);
-                        view.invoke(json!({"op":"audio_action", "action":"gain", "value":gain}), cx);
+                        view.audio_action_fast(json!({"op":"audio_action", "action":"gain", "value":gain}), cx);
                     })),
             )
             .child(
@@ -1943,7 +2297,10 @@ fn neighbour_ranges(
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioPanel, AudioRange, AudioState, PanDrag, PlaybackClock, neighbour_ranges, thumb_fractions};
+    use super::{
+        AudioDragDown, AudioPanel, AudioRange, AudioState, OptimisticDrag, PanDrag, PlaybackClock,
+        neighbour_ranges, thumb_fractions,
+    };
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2230,5 +2587,110 @@ mod tests {
             neighbour_ranges(&ranges, (4000, 6000), view),
             (Some((1500, 3500)), Some((7000, 7500)))
         );
+    }
+
+    #[test]
+    fn optimistic_drag_matches_dialogue_timing_clicks_and_drags() {
+        let down = |ms, right, alt| AudioDragDown {
+            ms,
+            right,
+            control: false,
+            alt,
+            snap_inverted: false,
+        };
+        // Right-click moves end boundary immediately and swaps if before start.
+        let (drag, preview) =
+            OptimisticDrag::begin(down(2500, true, false), 1000, 3000, 100, 10_000, true, false)
+                .unwrap();
+        assert_eq!(preview, (1000, 2500));
+        assert_eq!(drag.moved(500), (500, 1000));
+
+        // Left-click far from both markers jumps start, then fresh range when drag_timing=true.
+        let (drag, preview) =
+            OptimisticDrag::begin(down(500, false, false), 1000, 3000, 100, 10_000, true, false)
+                .unwrap();
+        assert_eq!(preview, (500, 3000));
+        assert_eq!(drag.moved(1800), (500, 1800));
+
+        // Same click with drag_timing=false keeps end anchored during drag.
+        let (drag, preview) =
+            OptimisticDrag::begin(down(500, false, false), 1000, 3000, 100, 10_000, false, false)
+                .unwrap();
+        assert_eq!(preview, (500, 3000));
+        assert_eq!(drag.moved(1800), (1800, 3000));
+
+        // Left-click within sensitivity of right marker grabs it without jumping on down.
+        let (drag, preview) =
+            OptimisticDrag::begin(down(2960, false, false), 1000, 3000, 100, 10_000, true, false)
+                .unwrap();
+        assert_eq!(preview, (1000, 3000));
+        assert_eq!(drag.moved(3400), (1000, 3400));
+
+        // Alt-drag shifts both boundaries clamped to [0, duration].
+        let (drag, preview) =
+            OptimisticDrag::begin(down(2000, false, true), 1000, 3000, 100, 4000, true, false)
+                .unwrap();
+        assert_eq!(preview, (1000, 3000));
+        assert_eq!(drag.moved(3500), (2500, 4000));
+        assert_eq!(drag.moved(500), (0, 1500));
+
+        // Karaoke mode defers boundary preview to host syllable dividers.
+        assert!(
+            OptimisticDrag::begin(down(1500, false, false), 1000, 3000, 100, 10_000, true, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rapid_left_then_right_click_chains_preview_before_host_replies() {
+        let mut panel = AudioPanel::new();
+        let state = AudioState {
+            loaded: true,
+            start: 1000,
+            end: 3000,
+            duration: 10_000,
+            drag_timing: true,
+            ..Default::default()
+        };
+        let (s1, e1) = panel.effective_selection(&state);
+        let (_, p1) = OptimisticDrag::begin(
+            AudioDragDown {
+                ms: 1200,
+                right: false,
+                control: false,
+                alt: false,
+                snap_inverted: false,
+            },
+            s1,
+            e1,
+            100,
+            state.duration,
+            state.drag_timing,
+            state.karaoke,
+        )
+        .unwrap();
+        panel.drag_preview = Some(p1);
+        assert_eq!(panel.effective_selection(&state), (1200, 3000));
+
+        // Right-click arrives before left-click RPC completes: chains from (1200, 3000).
+        let (s2, e2) = panel.effective_selection(&state);
+        let (_, p2) = OptimisticDrag::begin(
+            AudioDragDown {
+                ms: 2400,
+                right: true,
+                control: false,
+                alt: false,
+                snap_inverted: false,
+            },
+            s2,
+            e2,
+            100,
+            state.duration,
+            state.drag_timing,
+            state.karaoke,
+        )
+        .unwrap();
+        panel.drag_preview = Some(p2);
+        assert_eq!(panel.effective_selection(&state), (1200, 2400));
     }
 }

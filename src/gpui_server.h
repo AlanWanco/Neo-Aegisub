@@ -53,12 +53,16 @@ public:
 	/// flushes what the socket accepts. A second call replaces the queue only
 	/// after the first response is fully written, so callers must send one
 	/// response per request.
-	void Send(int client, std::string head, std::string_view body = {});
+	void Send(int client, std::string head, std::string_view body = {}, bool keep_alive = false);
+	/// Marks `client` as waiting on an asynchronous reply so no further requests
+	/// are dispatched on it until Send() completes.
+	void Defer(int client);
 	size_t Pending(int client) const;
 	void CloseClient(int client);
 
 private:
 	struct Connection {
+		int id = 0;
 		int fd = -1;
 		std::string in;
 		std::string out;
@@ -78,6 +82,7 @@ private:
 	Handler *handler;
 	int listener = -1;
 	std::map<int, Connection> connections;
+	int next_client_id = 1;
 	bool sockets_ready = false;
 	/// Self-pipe cast to a platform socket: the header stays free of winsock.
 	void *waker_read = nullptr;

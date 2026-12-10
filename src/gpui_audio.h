@@ -5,6 +5,7 @@
 
 #include <libaegisub/cajun/elements.h>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,8 +26,10 @@ class Audio {
 public:
     explicit Audio(agi::Context *context);
     ~Audio();
+    uint64_t Epoch() const;
+    uint64_t RenderRevision() const;
     std::string Snapshot();
-    RawReply Render(json::Object const& request);
+    void RenderAsync(json::Object const& request, std::function<void(RawReply)> done);
     std::string Interact(json::Object const& request);
 };
 }

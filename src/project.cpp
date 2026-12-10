@@ -337,9 +337,10 @@ void Project::DoLoadAudio(agi::fs::path const& path, bool quiet) {
 	if (!progress)
 		progress = new ProgressRunner();
 
+	std::unique_ptr<agi::AudioProvider> next_provider;
 	try {
 		try {
-			audio_provider = GetAudioProvider(path, *context->path, progress);
+			next_provider = GetAudioProvider(path, *context->path, progress);
 		}
 		catch (agi::UserCancelException const&) { return; }
 		catch (...) {
@@ -365,6 +366,10 @@ void Project::DoLoadAudio(agi::fs::path const& path, bool quiet) {
 		return ShowError(e.GetMessage());
 	}
 
+	// Keep the previous provider alive until listeners (AudioController and
+	// the GPUI audio render worker) have detached from it.
+	auto previous = std::move(audio_provider);
+	audio_provider = std::move(next_provider);
 	SetPath(audio_file, "?audio", "Audio", path);
 	AnnounceAudioProviderModified(audio_provider.get());
 }
