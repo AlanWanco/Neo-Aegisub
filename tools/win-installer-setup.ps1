@@ -97,12 +97,12 @@ if ((Get-CachedDepCtrlVersion $DepCtrlDir) -ne $DepCtrlVersion) {
 # 	Remove-Item $avsArchive
 # }
 
-# libmpv: LGPL build of mpv (zhongfly/mpv-winbuild, derived from shinchiro/mpv-winbuild-cmake).
-# Aegisub loads libmpv-2.dll at run time, so it ships beside the executables. Pins are
-# GitHub release asset digests (live API, 2026-11-07); the archive SHA256 is re-verified on download.
+# Aegisub ships the official Windows LGPL libmpv build beside its executables.
+# Pin a stable release and verify both the archive and the DLL.
+$LibmpvVersion = 'v0.42.0'
 $LibmpvPins = @{
-    x64   = @{ Url = 'https://github.com/zhongfly/mpv-winbuild/releases/download/2026-11-07-55d3feb45c/mpv-dev-lgpl-x86_64-20261107-git-55d3feb45c.7z'; Name = 'mpv-dev-lgpl-x86_64-20261107-git-55d3feb45c.7z'; Sha256 = '17bff1d2e90ad06a9d98ce0fae738feb64feaf10ddd804870e0144111a9715df'; DllSha256 = '6d9a3a97b7efa71476d2bc4717944a6d8ae6f6b769149796af08fb055d7b665a'; Machine = 0x8664 }
-    arm64 = @{ Url = 'https://github.com/zhongfly/mpv-winbuild/releases/download/2026-11-07-55d3feb45c/mpv-dev-lgpl-aarch64-20261107-git-55d3feb45c.7z'; Name = 'mpv-dev-lgpl-aarch64-20261107-git-55d3feb45c.7z'; Sha256 = '6210785d28c4d48e44dc7de083fe69c49411e0bf30a8a65b5bd4b659aadae891'; DllSha256 = 'f7d49de86a0a019ccd8c6a5baf16734ec5158760e9dc618ea10533441266858b'; Machine = 0xAA64 }
+    x64   = @{ Target = 'x86_64'; Sha256 = '8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce'; DllSha256 = '94fb87247732c59915cd59808bc582e843a71c22214b7b6c1e5563aa8149cef4'; Machine = 0x8664 }
+    arm64 = @{ Target = 'aarch64'; Sha256 = 'e5092a8ec0878127fcac2c33d15c566c569bd9dcf13cee4829ae91a2770abbcb'; DllSha256 = 'e2279bc2f05e1a7fb834159ba05527f1cf3d03f66646cbfde50bd1742515a28a'; Machine = 0xAA64 }
 }
 
 function Get-Sha256 {
@@ -133,56 +133,67 @@ function Get-PeMachine {
 $LibmpvDir = Join-Path $DepsDir "libmpv\$Architecture"
 $LibmpvDll = Join-Path $LibmpvDir "libmpv-2.dll"
 $LibmpvPin = $LibmpvPins[$Architecture]
-$LicenseSha = '72b672113d642cbb8ef5dcc76938db801983c56e50b1400ab930f1a64d6dc8d9'
-$LicenseFile = Join-Path $LibmpvDir "LICENSE.LGPL"
+$LibmpvName = "libmpv-$LibmpvVersion-$($LibmpvPin.Target)-w64-mingw32-lgpl.zip"
+$LibmpvUrl = "https://github.com/mpv-player/mpv/releases/download/$LibmpvVersion/$LibmpvName"
+# The ZIP carries mpv's LGPL-2.1 text. The release also requires the v3 texts
+# for the combined binary with LGPL FFmpeg.
+$LibmpvLicenses = @{
+    'LICENSE.LGPL'   = '72b672113d642cbb8ef5dcc76938db801983c56e50b1400ab930f1a64d6dc8d9'
+    'LICENSE.LGPLv3' = 'da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768'
+    'LICENSE.GPLv3'  = '8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903'
+}
 $libmpvReady = (Test-Path -LiteralPath $LibmpvDll -PathType Leaf) -and
-    (Test-Path -LiteralPath $LicenseFile -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $LibmpvDir "PROVENANCE.txt") -PathType Leaf)
-if ($libmpvReady) {
-    $libmpvReady = (Get-Sha256 $LibmpvDll) -eq $LibmpvPin.DllSha256 -and
-        (Get-Sha256 $LicenseFile) -eq $LicenseSha
+    (Test-Path -LiteralPath (Join-Path $LibmpvDir "PROVENANCE.txt") -PathType Leaf) -and
+    (Get-Sha256 $LibmpvDll) -eq $LibmpvPin.DllSha256
+foreach ($name in $LibmpvLicenses.Keys) {
+    if (!$libmpvReady) { break }
+    $path = Join-Path $LibmpvDir $name
+    $libmpvReady = (Test-Path -LiteralPath $path -PathType Leaf) -and
+        (Get-Sha256 $path) -eq $LibmpvLicenses[$name]
 }
 if (!$libmpvReady) {
     New-Item -ItemType Directory -Path $LibmpvDir -Force | Out-Null
-    $LibmpvArchive = Join-Path $LibmpvDir $LibmpvPin.Name
+    $LibmpvArchive = Join-Path $LibmpvDir $LibmpvName
     $LibmpvStage = Join-Path $LibmpvDir "stage"
     try {
-        Invoke-WebRequest $LibmpvPin.Url -OutFile $LibmpvArchive -UseBasicParsing
+        Invoke-WebRequest $LibmpvUrl -OutFile $LibmpvArchive -UseBasicParsing
         $archiveSha = Get-Sha256 $LibmpvArchive
         if ($archiveSha -ne $LibmpvPin.Sha256) {
             throw "libmpv archive SHA256 is $archiveSha, expected $($LibmpvPin.Sha256)"
         }
-        7z x $LibmpvArchive "-o$LibmpvStage" -y | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to extract libmpv (7z exited with code $LASTEXITCODE)"
-        }
-        $libmpvFound = Get-ChildItem -LiteralPath $LibmpvStage -Recurse -Filter "libmpv-2.dll" -File | Select-Object -First 1
-        if (!$libmpvFound) {
-            throw "libmpv archive does not contain libmpv-2.dll"
-        }
-        $libmpvMachine = Get-PeMachine $libmpvFound.FullName
+        Expand-Archive -LiteralPath $LibmpvArchive -DestinationPath $LibmpvStage -Force
+        $stagedDll = Join-Path $LibmpvStage 'libmpv-2.dll'
+        $libmpvMachine = Get-PeMachine $stagedDll
         if ($libmpvMachine -ne $LibmpvPin.Machine) {
             throw "libmpv-2.dll machine type 0x$('{0:X4}' -f $libmpvMachine) does not match $Architecture (0x$('{0:X4}' -f $LibmpvPin.Machine))"
         }
-        $dllSha = Get-Sha256 $libmpvFound.FullName
+        $dllSha = Get-Sha256 $stagedDll
         if ($dllSha -ne $LibmpvPin.DllSha256) {
             throw "libmpv-2.dll SHA256 is $dllSha, expected $($LibmpvPin.DllSha256)"
         }
+        foreach ($version in @('LGPLv3', 'GPLv3')) {
+            Invoke-WebRequest "https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.0.2/COPYING.$version" `
+                -OutFile (Join-Path $LibmpvStage "LICENSE.$version") -UseBasicParsing
+        }
+        foreach ($name in $LibmpvLicenses.Keys) {
+            $licenseActual = Get-Sha256 (Join-Path $LibmpvStage $name)
+            if ($licenseActual -ne $LibmpvLicenses[$name]) {
+                throw "$name SHA256 is $licenseActual, expected $($LibmpvLicenses[$name])"
+            }
+        }
+        foreach ($name in $LibmpvLicenses.Keys) {
+            Copy-Item -LiteralPath (Join-Path $LibmpvStage $name) -Destination $LibmpvDir -Force
+        }
         Set-Content -LiteralPath (Join-Path $LibmpvDir "PROVENANCE.txt") -Value @(
             "libmpv ($Architecture)"
-            "Source: $($LibmpvPin.Url)"
+            "Source: $LibmpvUrl"
             "Archive SHA256: $archiveSha"
             "libmpv-2.dll SHA256: $dllSha"
-            "Upstream: https://github.com/zhongfly/mpv-winbuild (LGPL build, tag 2026-11-07-55d3feb45c), based on https://github.com/shinchiro/mpv-winbuild-cmake"
-            "License: LGPL-2.1 text in LICENSE.LGPL (https://raw.githubusercontent.com/mpv-player/mpv/master/LICENSE.LGPL, SHA256 72b672113d642cbb8ef5dcc76938db801983c56e50b1400ab930f1a64d6dc8d9)"
+            "Release and source: https://github.com/mpv-player/mpv/releases/tag/$LibmpvVersion"
+            "Build recipe: https://github.com/mpv-player/mpv/blob/$LibmpvVersion/ci/build-mingw64-full.sh"
+            'License: upstream LGPLv3 build. LICENSE.LGPL comes from the ZIP. LICENSE.LGPLv3 and LICENSE.GPLv3 come from FFmpeg n8.0.2.'
         )
-        # The archive ships no license text, so take mpv's LGPL-2.1 text, pinned by SHA256.
-        Invoke-WebRequest 'https://raw.githubusercontent.com/mpv-player/mpv/master/LICENSE.LGPL' -OutFile $LicenseFile -UseBasicParsing
-        $licenseActual = Get-Sha256 $LicenseFile
-        if ($licenseActual -ne $LicenseSha) {
-            throw "LICENSE.LGPL SHA256 is $licenseActual, expected $LicenseSha"
-        }
-        Copy-Item -LiteralPath $libmpvFound.FullName -Destination $LibmpvDll
+        Copy-Item -LiteralPath $stagedDll -Destination $LibmpvDll -Force
     } finally {
         Remove-Item -LiteralPath $LibmpvStage -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $LibmpvArchive -Force -ErrorAction SilentlyContinue

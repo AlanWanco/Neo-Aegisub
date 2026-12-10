@@ -68,7 +68,7 @@
 - [x] 缩放、复位与中键平移由 GPUI 负责，画面与覆盖层共用同一变换；安全区方框在 GPUI 重绘，宿主只提供开关状态。“适应”缩放预设下拉按钮使用常驻描边胶囊；“适应窗口”按钮使用内置 fullscreen SVG，保留悬停提示与无障碍名称。
 - [ ] Windows/Linux 的 `video_frame` 直传、覆盖层指针映射与 DPI 缩放验证。
 - [x] macOS / Windows libmpv 实验接入（工作区“libmpv”开关）：连续播放且画面适应窗口时，使用固定在预览区的原生视频窗口，跳过 BGRA 取帧；暂停、视觉工具、安全区、缩放/平移时使用原 GPUI/libass 预览。音频仍由宿主管理。字幕通过 `native_subtitles` 导出临时 ASS，并按文档 revision 更新；宿主关闭时清理文件。mpv 命令、时钟读取和销毁不阻塞 GPUI 主线程。macOS 使用无边框子 NSWindow；Windows 使用 GPUI 主窗的 owned popup 容器（`WS_POPUP`、不激活、无任务栏按钮、分层透明并在 `WM_NCHITTEST` 回 `HTTRANSPARENT`），输入仍交给 GPUI。macOS 包内运行库已实际验证 1080p60 视频、ASS 字幕和暂停切回编辑预览；Windows 桌面已实测，见本节 2026-11-08 复核记录。
-- [x] Windows x64 / ARM64 打包动态 libmpv：固定 `zhongfly/mpv-winbuild` 的 `2026-11-07-55d3feb45c` LGPL 构建，校验下载归档、解压 DLL 与许可证 SHA-256 和 PE 架构；安装包、便携包随附 `libmpv-2.dll` 和 `licenses/libmpv`。本机已实际下载校验两种架构；x64 便携 ZIP 使用既有 CI 可执行文件和新运行库验证通过，不能替代新版 Windows 桌面验收。
+- [x] Windows x64 / ARM64 打包动态 libmpv：固定 mpv 官方 `v0.42.0` 的 LGPL ZIP，校验下载归档、解压 DLL 与许可证的 SHA-256 和 PE 架构。安装包和便携包随附 `libmpv-2.dll` 与 `licenses/libmpv`。
 - [x] macOS arm64 / x86_64 运行库：`tools/macos-build-libmpv.py` 固定源码版本与 SHA-256，构建 LGPL mpv 0.41.0、FFmpeg 8.0.2、libass 0.17.5、libplacebo 7.387.0 与 glslang 14.3.0，并直接链接固定的 MoltenVK 1.4.2。两种架构均已构建，新增动态库的架构、最低系统版本不高于 macOS 13.0、仅依赖包内或系统库的检查通过；打包递归搬运依赖和许可证，不需要 Vulkan loader 或 ICD 清单。实际 arm64 应用包通过结构检查并运行；该冒烟包复用了既有宿主依赖，不能证明整包在 macOS 13 上运行，也未在 Intel Mac 上执行。
 - [x] Windows libmpv 桌面验收：CI 冒烟步骤检查原生视频窗口（主窗子窗与前端进程顶层窗一并枚举，popup 不是子窗）、预览边界、窗口缩放跟随、`WindowFromPoint` 仍命中 GPUI 主窗且容器对 `WM_NCHITTEST` 回 `HTTRANSPARENT`、两帧像素必须不同、播放时钟推进和暂停隐藏。Linux 仍使用原 BGRA 预览。
 - [x] 原生工具栏显示状态，偏好设置与原命令/快捷键即时同步。
