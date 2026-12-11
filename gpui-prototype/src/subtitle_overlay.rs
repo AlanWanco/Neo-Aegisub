@@ -68,6 +68,11 @@ impl SubtitleLayer {
         self.layer.set_image(image);
     }
 
+    /// Keeps the layer above the window that shows the picture.
+    pub fn stay_above(&mut self, picture: usize) {
+        self.layer.stay_above(picture);
+    }
+
     /// Releases the native window. Main thread.
     pub fn detach(&mut self) {
         self.layer.detach();
@@ -359,6 +364,10 @@ mod platform {
             }
         }
 
+        /// The layer is a child of the GPUI window, so it already sits above
+        /// the picture; there is no separate window to order against.
+        pub fn stay_above(&mut self, _picture: usize) {}
+
         pub fn set_image(&mut self, image: Option<Image>) {
             let Some(image) = image.filter(|image| !image.is_empty()) else {
                 self.drop_image();
@@ -492,6 +501,9 @@ mod platform {
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const GW_HWNDPREV: u32 = 0x0003;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const WM_NCHITTEST: u32 = 0x0084;
@@ -588,6 +600,7 @@ mod platform {
             cy: i32,
             flags: u32,
         ) -> i32;
+        fn GetWindow(hwnd: Hwnd, command: u32) -> Hwnd;
         fn GetDpiForWindow(hwnd: Hwnd) -> u32;
         fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
         fn GetDC(hwnd: Hwnd) -> *mut c_void;
@@ -688,6 +701,8 @@ mod platform {
         visible: bool,
         /// Whether a bitmap is currently uploaded.
         painted: bool,
+        /// The window the layer has to stay above, once the caller named one.
+        picture: Option<Hwnd>,
     }
 
     impl Layer {
@@ -739,6 +754,7 @@ mod platform {
                 },
                 visible: false,
                 painted: false,
+                picture: None,
             })
         }
 
@@ -771,6 +787,13 @@ mod platform {
                 );
             }
             self.visible = visible;
+            self.apply();
+        }
+
+        /// Names the window that shows the picture; the layer is ordered
+        /// directly above it whenever it is shown.
+        pub fn stay_above(&mut self, picture: usize) {
+            self.picture = Some(picture as Hwnd);
             self.apply();
         }
 
@@ -832,14 +855,38 @@ mod platform {
         /// Shows the layer only while the caller wants it and it has something
         /// to show: a layered window keeps its last pixels while hidden.
         fn apply(&mut self) {
+            let show = self.visible && self.painted;
             unsafe {
-                ShowWindow(
+                ShowWindow(self.window, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            if show {
+                self.stay_above_picture();
+            }
+        }
+
+        /// Puts the layer directly above the picture's window.
+        ///
+        /// Showing a popup window again moves it to the top of the z-order,
+        /// and mpv's window is shown on every resume from an overlay (a
+        /// dropdown, a notice, the visual tools). Windows would then composite
+        /// the picture over the subtitles, leaving a paused frame without them
+        /// until something else re-stacked the layer. Ordering it explicitly
+        /// here does not depend on creation or show order.
+        fn stay_above_picture(&self) {
+            let Some(picture) = self.picture else { return };
+            unsafe {
+                let above = GetWindow(picture, GW_HWNDPREV);
+                if above == self.window {
+                    return;
+                }
+                SetWindowPos(
                     self.window,
-                    if self.visible && self.painted {
-                        SW_SHOWNOACTIVATE
-                    } else {
-                        SW_HIDE
-                    },
+                    above,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
         }

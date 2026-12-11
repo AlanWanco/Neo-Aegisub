@@ -442,3 +442,7 @@ GPUI 面板可逐组调整、撤回、接受当前行、分别跳过源/目标�
 字幕层此前借用视频 provider 的渲染器并调用 `AsyncVideoProvider::GetSubtitles`，把毫秒当秒传进去（该函数内部再除 1000），libass 实际只收到 t≈0.002 s，位图恒为空。改正单位后，主线程渲染与视频工作线程并发使用同一个 `ASS_Renderer`，`hb_vector_t::alloc` 中堆损坏触发 SIGTRAP（`aegisub-2026-11-13-231902.ips`）。层因此自持渲染器：`SubtitlesProviderFactory::GetProvider(&runner)`，`runner` 是文件内联的 `BackgroundRunner`（provider 保存指针，须比它长寿）；用 `ScriptFingerprint`（Info/Styles/Attachments/Events 的 `GetEntryData` 做 FNV）只在脚本变化时 `LoadSubtitles`，渲染器名变化时重建 provider；黑/白两帧本地解算 alpha（与原 `GetSubtitles` 同一算法），裁剪与预乘不变。
 
 验收：前后端 release 构建通过，31 项前端测试通过。macOS 无 CSRI，临时把桥字段硬编码为 `CSRI/libass`：暂停在第 75 帧时层位图 857×184、位于 (368,839)、630752 字节；逐帧 30/60/90 时包围盒 x 为 46/261/475、serial 24/25/26，暂停下确实随帧更新。播放时 mpv 与字幕层两个窗口同矩形在屏、serial 增至 62；停止后两窗仍在原位，截取画面可见 `Growing line`、`Moving line` 叠在视频上；三次播放/停止循环无新崩溃报告；定位到第 0 帧时层回 `empty`、像素体为 0 而窗口不动。Windows 分支本机无法运行，仅源码核对；临时硬编码与内联调试已复原，`App/Auto/Load Linked Files` 与截图/样本按测试前备份恢复。
+
+2026-12-11 CSRI 字幕层的 z 序：宿主的字幕层与 mpv 的画面窗口都是无激活弹窗，系统在窗口重新显示时把它提到 z 序顶端；画面在每次覆盖层（下拉菜单、提示条、视觉工具）关闭后重新显示，层就被压到画面下面，暂停帧因此看不到字幕，而播放时反复重绘恰好让它留在最上层。层现在每次显示时把自己插到画面窗口正上方（`GetWindow(picture, GW_HWNDPREV)` 已是本层时跳过），不再依赖创建或显示顺序；macOS 的层是 GPUI 窗口的子窗口，保持空实现，mpv 侧只多暴露一个窗口句柄。
+
+验收：前端 release 构建 22.04 s 通过，33 项前端测试通过，`cargo check --target x86_64-pc-windows-gnu` 通过（仅 theme_reveal.rs 既有的两处重复声明告警）；`git diff --check` 无输出。macOS 没有 CSRI，未运行真实字幕层；Windows 行为待人工验收。

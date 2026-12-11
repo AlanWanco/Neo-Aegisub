@@ -488,6 +488,19 @@ impl MpvSurface {
         &self.path
     }
 
+    /// The window mpv draws into, for stacking the host's subtitle layer
+    /// directly above it. macOS attaches that layer to the picture instead.
+    pub fn native_window(&self) -> Option<usize> {
+        #[cfg(target_os = "windows")]
+        {
+            Some(self.video.hwnd())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
     pub fn subtitle_revision(&self) -> Option<u64> {
         self.subtitle_revision
     }
@@ -1171,6 +1184,10 @@ mod platform {
         /// `wid` makes mpv render into the container.
         pub fn options(&self) -> Vec<(&'static str, String)> {
             vec![("wid", (self.hwnd as usize).to_string())]
+        }
+
+        pub fn hwnd(&self) -> usize {
+            self.hwnd as usize
         }
 
         /// Places the popup over `bounds` and shows or hides it.

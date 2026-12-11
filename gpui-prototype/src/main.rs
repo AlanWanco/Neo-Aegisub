@@ -5059,6 +5059,7 @@ impl Workspace {
             frame_secs,
         );
         surface.place(viewport, self.native_visible);
+        let picture_window = surface.native_window();
         let native_revision = surface.subtitle_revision();
         // The renderer's own subtitles ride above mpv's picture: the host sends
         // a bitmap only when its rendering changes, and an empty line takes the
@@ -5073,6 +5074,12 @@ impl Workspace {
             if let Some(layer) = self.subtitle_layer.as_mut() {
                 // Placement first: it sets the scale the bitmap is drawn at.
                 layer.place(picture, true);
+                // Windows re-stacks a popup whenever it is shown again, and
+                // mpv's window is shown after every overlay; without this the
+                // picture would cover a paused frame's subtitles.
+                if let Some(picture_window) = picture_window {
+                    layer.stay_above(picture_window);
+                }
                 if let Some(image) = self.subtitle_layer_image.take() {
                     layer.set_image(Some(image));
                 }
