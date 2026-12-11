@@ -32,6 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        trigger: ["${{ github.event_name == 'workflow_dispatch' && 'manual' || 'automatic' }}"]
         config:
           - name: Windows MSVC Release
             os: windows-latest
@@ -101,7 +102,8 @@ jobs:
             package_arch: linux-aarch64
             buildtype: release
             args: -Db_pch=false
-          - name: macOS arm64 Release
+          - &macos-release
+            name: macOS arm64 Release
             os: macos-15
             sccache-key: macos-arm64-clang
             native_args: --native-file tools/macos-release.ini
@@ -135,6 +137,10 @@ jobs:
               -Ddav1d:enable_tools=false
               -Dzlib:tests=disabled
               --force-fallback-for=boost,libass,zlib,freetype2,fribidi,harfbuzz,ffms2,libavformat,libavcodec,libswscale,libavutil,libswresample,dav1d,hunspell,uchardet,icu-uc,icu-i18n,libcurl
+        # The independent macOS lane handles automatic DMG builds.
+        exclude:
+          - trigger: automatic
+            config: *macos-release
 
     steps:
       - uses: actions/checkout@v7
