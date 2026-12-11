@@ -203,6 +203,8 @@ macOS 个人词典属于系统状态，隔离 profile 不能隔离学习词。�
 
 2026-11-04 字幕列表按住拖选与活动行贴顶跟随：`gpui-prototype/src/main.rs` 的列表行新增 `on_mouse_move`——按下时记录 `grid_drag_anchor`/`grid_drag_row` 并置 `follow_suppressed`，光标移到别的行就按锚点调 `select_range(anchor, id)` 画一段连续区间（`{"op":"select","id":target,"ids":[…]}`），同一行内移动不再发请求；`grid_drag_anchor` 在 `on_mouse_move` 见到左键已松开时清空，列表视口的 `capture_any_mouse_up` 兜住释放在行间留白的情况。原先 `select_lines(extend)` 内联的 Shift 区间计算抽成 `select_range()`，两处共用。跟随一侧在 `apply_snapshot()` 里 `self.selected_line = selected;` 之后：活动行变了、且不是指针手势（`!follow_suppressed`）时，用与列表同一套过滤谓词 `matches_subtitle_filter()`（从渲染时的内联闭包抽出）算出该行在过滤后列表中的序号，`list_scroll_handle.scroll_to_item_strict(index, ScrollStrategy::Top)` 把它钉在顶部，随后无条件复位 `follow_suppressed`。验证走的是真实事件路径：临时加了 `AEGISUB_GPUI_DEBUG_DRAG` 环境变量驱动的 `debug_drag()`（`Window::dispatch_event` 发 MouseDown/16 次 MouseMove/MouseUp，验证后整段删除并重建）：120 行探针脚本上从第 2 行拖到第 5 行，`snapshot.selected` 得到 `[3,4,5,6]`、active 落在末行，列表没有跟着滚；宿主侧 `select` 到第 40 行后截图 OCR 显示顶行即该行（`039/0`，id 对应行号减一），说明贴顶跟随生效。系统层合成鼠标要 `AXIsProcessTrusted`，`swift`/`osascript` 均未获授权（`AXIsProcessTrusted: false`、System Events `click at` 返回 `missing value` 且不产生事件），因此改走应用内分发。
 
+字幕列表自动跟随现在把当前字幕放在可见列表的第三行，保留前两行供参考。靠近列表首尾时，滚动位置按现有边界限制。
+
 2026-11-04 波形单击不再误建零长选区：GPUI 在按住鼠标时可能收到坐标未变的移动事件，旧处理无条件设置 `drag_moved`，从而把宿主返回的结束标记拖到开始位置。现在按下时记录横坐标，移动达到 3 逻辑像素后才进入拖动。真实窗口事件验证：同坐标按下、移动、抬起，修复前为 2665–2665 ms，修复后为 2665–5000 ms；实际拖动仍能移动标记，右键仍只调整结束时间。
 
 2026-11-04 波形缓存满后不再持续加载：48 张图片的缓存淘汰顺序修正为先淘汰过期参数的图片，再按距离选择；原先布尔值取反，刚生成的有效图片反而会被立即丢弃并反复请求。真实窗口连续改变增益填满缓存后删除单行，修复前一直显示「正在生成音频画面…」且有 3 个请求在途；修复后波形与时间标记正常，缓存仍为 48 张、在途请求归零。

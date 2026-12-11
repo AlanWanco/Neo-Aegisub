@@ -1595,8 +1595,9 @@ enum WorkspaceResizeDrag {
         start_x: gpui_kit::Pixels,
         start_width: f32,
     },
-    /// Width of the left column (audio and video) beside the editor and list.
+    /// Horizontal divider in the video workspace or the wide audio workspace.
     ColumnSplit {
+        subtitle_editor: bool,
         start_x: gpui_kit::Pixels,
         start_width: f32,
     },
@@ -1633,6 +1634,8 @@ struct Workspace {
     audio_panel_height: f32,
     /// Width of the left column; `None` splits the body evenly.
     column_split: Option<f32>,
+    /// Width of the editor in the wide audio workspace.
+    subtitle_split: Option<f32>,
     /// Height of the font preview at the top of the style editor.
     style_preview_height: f32,
     /// Width the user dragged the line inspector to; `None` keeps the default.
@@ -1977,6 +1980,7 @@ impl Workspace {
             layout_drag: None,
             audio_panel_height: 80.,
             column_split: None,
+            subtitle_split: None,
             style_preview_height: 132.,
             properties_rail_width: None,
             time_in_frames: false,
@@ -2140,10 +2144,8 @@ impl Workspace {
             };
         }
         self.selected_line = selected;
-        // Timing moves the active row one line at a time, so the list keeps it
-        // pinned to the top: the rows coming up next stay under it instead of
-        // scrolling off the bottom edge. A pointer gesture in the grid is the
-        // one exception, since the row it picked has to stay where it was hit.
+        // Keep two preceding rows in view when timing advances. Pointer
+        // gestures keep the picked row where it was hit.
         if active_changed && !self.follow_suppressed && selected >= 0 {
             let filter = self.search.read(cx).value().to_lowercase();
             if let Some(index) = snapshot
@@ -2152,8 +2154,11 @@ impl Workspace {
                 .filter(|line| matches_subtitle_filter(line, &filter))
                 .position(|line| line.id == selected)
             {
-                self.list_scroll_handle
-                    .scroll_to_item_strict(index, gpui_kit::ScrollStrategy::Top);
+                self.list_scroll_handle.scroll_to_item_strict_with_offset(
+                    index,
+                    gpui_kit::ScrollStrategy::Top,
+                    2,
+                );
             }
         }
         self.follow_suppressed = false;
@@ -8941,6 +8946,7 @@ impl Workspace {
     fn render_subtitle_panel(
         &mut self,
         rail: Option<f32>,
+        editor_split: Option<(f32, gpui_kit::AnyElement)>,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -8977,6 +8983,7 @@ impl Workspace {
         // Secondary columns scale with the configured grid font so the list
         // reads as one type scale instead of 16px text beside 11px labels.
         let secondary_size = (grid_size * 0.9).clamp(12., 22.);
+        let min_text_width = if editor_split.is_some() { 80. } else { MIN_TEXT_COLUMN };
         // Column widths follow the type size, otherwise a larger grid font
         // pushes the time range into the style column. Anything the user has
         // dragged keeps its pixel width instead.
@@ -8992,7 +8999,7 @@ impl Workspace {
         // column floor) instead of overflowing.
         let grid_width = self.subtitle_grid_width;
         let columns: std::rc::Rc<Vec<(SubtitleColumn, f32)>> = if grid_width > 0. {
-            let room = grid_width - 26. - COLUMN_GAP * columns.len() as f32 - MIN_TEXT_COLUMN;
+            let room = grid_width - 26. - COLUMN_GAP * columns.len() as f32 - min_text_width;
             let total: f32 = columns.iter().map(|(_, width)| *width).sum();
             if total > room && room > 0. {
                 // Widths the user dragged are honoured; only the untouched
@@ -9015,12 +9022,11 @@ impl Workspace {
                     .iter()
                     .zip(&dragged)
                     .filter(|(_, dragged)| !**dragged)
-                    .map(|((column, _), _)| column.min_width())
+                    .map(|((column, width), _)| column.min_width().min(*width))
                     .sum();
                 let auto: f32 = total - fixed;
                 if fixed + floors <= room {
-                    let factor = (room - fixed).max(0.) / auto.max(1.);
-                    let factor = factor.min(1.);
+                    let factor = (room - fixed - floors) / (auto - floors).max(1.);
                     std::rc::Rc::new(
                         columns
                             .iter()
@@ -9029,7 +9035,8 @@ impl Workspace {
                                 if *dragged {
                                     (*column, *width)
                                 } else {
-                                    (*column, (*width * factor).max(column.min_width()))
+                                    let floor = column.min_width().min(*width);
+                                    (*column, floor + (*width - floor) * factor)
                                 }
                             })
                             .collect(),
@@ -9041,9 +9048,7 @@ impl Workspace {
                     std::rc::Rc::new(
                         columns
                             .iter()
-                            .map(|(column, width)| {
-                                (*column, (*width * factor).max(column.min_width()))
-                            })
+                            .map(|(column, width)| (*column, *width * factor))
                             .collect(),
                     )
                 }
@@ -9113,7 +9118,7 @@ impl Workspace {
             .when(!appearance.edit_font.is_empty(), |editor| {
                 editor.font_family(appearance.edit_font.clone())
             });
-        let mut format_toolbar = div().h_flex().flex_wrap().gap_1().items_center();
+        let mut format_toolbar = div().h_flex().gap_1().items_center().flex_shrink_0();
         // One palette button with the four colour slots behind a menu: four
         // identical AB buttons said nothing about which slot they edited.
         let color_weak = cx.weak_entity();
@@ -9182,7 +9187,7 @@ impl Workspace {
                 Button::new(id)
                     .rounded(gpui_kit::px(999.))
                     .small()
-                    .px(gpui_kit::px(13.))
+                    .px(gpui_kit::px(8.))
                     .py(gpui_kit::px(3.))
                     .child(Icon::new(icon).size(px(15.)))
                     .accessibility_label(label)
@@ -9195,11 +9200,9 @@ impl Workspace {
             );
         }
         format_toolbar = format_toolbar.child(color_menu);
-        // These two toggles close the formatting row: they change what the
-        // timing fields and the editor show, and a row of their own would hold
-        // two chips on an otherwise empty line.
+        // Keep the display toggles with the formatting controls in the header.
         format_toolbar = format_toolbar
-            .child(div().mx_1().h(px(16.)).w(px(1.)).bg(p.divider))
+            .child(div().mx_1().h(px(16.)).w(px(1.)).flex_shrink_0().bg(p.divider))
             .child(crate::page::with_tooltip(
                 crate::page::toggle_chip(
                     cx,
@@ -9214,6 +9217,7 @@ impl Workspace {
                     self.time_in_frames,
                     self.snapshot.fps.is_none(),
                 )
+                .flex_shrink_0()
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.time_in_frames = !view.time_in_frames;
                     let fps = view.snapshot.fps.unwrap_or(0.);
@@ -9261,6 +9265,7 @@ impl Workspace {
                     self.show_original,
                     false,
                 )
+                .flex_shrink_0()
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.show_original = !view.show_original;
                     cx.notify();
@@ -9444,8 +9449,6 @@ impl Workspace {
                     })),
             );
         }
-        // Header, formatting bar and the text box stay in one column so the
-        // inspector can sit beside them as a second column.
         let editor_content = div()
             .v_flex()
             .flex_1()
@@ -9462,66 +9465,75 @@ impl Workspace {
                             .gap_2()
                             .items_center()
                             .child(
-                                Icon::new(IconName::Pencil)
-                                    .size(px(15.))
-                                    .text_color(p.muted),
+                                div()
+                                    .h_flex()
+                                    .h(px(26.))
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(Icon::new(IconName::Pencil).size(px(15.)).text_color(p.muted))
+                                    .child(div().text_sm().font_semibold().child("文本编辑")),
                             )
                             .child(
                                 div()
+                                    .id("subtitle-editor-format-toolbar")
+                                    .h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(format_toolbar)
+                                    .overflow_x_scrollbar(),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .gap_2()
                                     .flex_shrink_0()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child("文本编辑"),
+                                    .child(
+                                        Button::new("previous-subtitle-line")
+                                            .rounded(gpui_kit::px(999.))
+                                            .small()
+                                            .px(gpui_kit::px(9.))
+                                            .py(gpui_kit::px(3.))
+                                            .child(Icon::new(IconName::ChevronUp).size(px(15.)))
+                                            .accessibility_label("上一条字幕")
+                                            .tooltip("上一条字幕")
+                                            .ghost()
+                                            .disabled(previous_line.is_none())
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                if let Some(id) = previous_line {
+                                                    view.select_lines(id, false, false, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("next-subtitle-line")
+                                            .rounded(gpui_kit::px(999.))
+                                            .small()
+                                            .px(gpui_kit::px(9.))
+                                            .py(gpui_kit::px(3.))
+                                            .child(Icon::new(IconName::ChevronDown).size(px(15.)))
+                                            .accessibility_label("下一条字幕")
+                                            .tooltip("下一条字幕")
+                                            .ghost()
+                                            .disabled(next_line.is_none())
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                if let Some(id) = next_line {
+                                                    view.select_lines(id, false, false, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("apply-edit").rounded(gpui_kit::px(999.)).small().px(gpui_kit::px(13.)).py(gpui_kit::px(3.))
+                                            .icon(IconName::Check)
+                                            .label("应用文本")
+                                            .ghost()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let id = this.selected_line;
+                                                let text = this.editor_text(cx);
+                                                this.invoke(json!({"op":"edit", "id":id, "ids":this.snapshot.selected, "text":text}), cx);
+                                            })),
+                                    ),
                             )
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("previous-subtitle-line")
-                                    .rounded(gpui_kit::px(999.))
-                                    .small()
-                                    .px(gpui_kit::px(9.))
-                                    .py(gpui_kit::px(3.))
-                                    .child(Icon::new(IconName::ChevronUp).size(px(15.)))
-                                    .accessibility_label("上一条字幕")
-                                    .tooltip("上一条字幕")
-                                    .ghost()
-                                    .disabled(previous_line.is_none())
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Some(id) = previous_line {
-                                            view.select_lines(id, false, false, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("next-subtitle-line")
-                                    .rounded(gpui_kit::px(999.))
-                                    .small()
-                                    .px(gpui_kit::px(9.))
-                                    .py(gpui_kit::px(3.))
-                                    .child(Icon::new(IconName::ChevronDown).size(px(15.)))
-                                    .accessibility_label("下一条字幕")
-                                    .tooltip("下一条字幕")
-                                    .ghost()
-                                    .disabled(next_line.is_none())
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Some(id) = next_line {
-                                            view.select_lines(id, false, false, cx);
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("apply-edit").rounded(gpui_kit::px(999.)).small().px(gpui_kit::px(13.)).py(gpui_kit::px(3.))
-                                    .icon(IconName::Check)
-                                    .label("应用文本")
-                                    .ghost()
-
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let id = this.selected_line;
-                                        let text = this.editor_text(cx);
-                                        this.invoke(json!({"op":"edit", "id":id, "ids":this.snapshot.selected, "text":text}), cx);
-                                    })),
-                            ),
                     )
-                    .child(format_toolbar)
                     .when(self.show_original, |col| {
                         col.child(
                             div()
@@ -9686,7 +9698,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(MIN_TEXT_COLUMN))
+                            .min_w(px(min_text_width))
                             .text_size(px(secondary_size))
                             .text_color(muted)
                             .child("字幕文本"),
@@ -9899,7 +9911,7 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .flex_1()
-                                                .min_w(px(MIN_TEXT_COLUMN))
+                                                .min_w(px(min_text_width))
                                                 .overflow_hidden()
                                                 .text_ellipsis()
                                                 .text_size(px(grid_size))
@@ -9925,6 +9937,47 @@ impl Workspace {
                         .size_full(),
                     ),
             );
+        let editor_height = editor_height
+            + if rail.is_none() { self.properties_height() } else { 0. };
+        let card_border = if focused { p.accent } else { p.border };
+        if let Some((width, divider)) = editor_split {
+            let card = || {
+                div()
+                    .v_flex()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded(px(crate::workspace_theme::RADIUS_LG))
+                    .border_1()
+                    .border_color(card_border)
+            };
+            return div()
+                .h_flex()
+                .items_stretch()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .gap_1()
+                .child(
+                    card().w(px(width)).flex_shrink_0().bg(p.surface).child(
+                        div()
+                            .id("split-subtitle-editor-scroll")
+                            .v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(editor_section.flex_grow(1.).min_h(px(editor_height))),
+                    ),
+                )
+                .child(divider)
+                .child(
+                    card()
+                        .flex_1()
+                        .min_w_0()
+                        .bg(line_bg)
+                        .pb(px(crate::workspace_theme::RADIUS_LG))
+                        .child(subtitle_list.flex_1()),
+                );
+        }
         div()
             .relative()
             .v_flex()
@@ -9934,7 +9987,7 @@ impl Workspace {
             .overflow_hidden()
             .rounded(px(crate::workspace_theme::RADIUS_LG))
             .border_1()
-            .border_color(if focused { p.accent } else { p.border })
+            .border_color(card_border)
             .bg(line_bg)
             // The list viewport paints a square background that gpui clips to
             // a rectangle, so it covers the card's rounded bottom corners.
@@ -9944,16 +9997,7 @@ impl Workspace {
             // The stacked properties card is a child of this section, so the
             // section has to budget for it; otherwise the card is laid out over
             // the editor's toolbars and clips them.
-            .child(
-                editor_section
-                    .h(px(editor_height
-                        + if rail.is_none() {
-                            self.properties_height()
-                        } else {
-                            0.
-                        }))
-                    .flex_shrink_0(),
-            )
+            .child(editor_section.h(px(editor_height)).flex_shrink_0())
             .child(
                 div()
                     .id("subtitle-editor-list-resize-handle")
@@ -10462,13 +10506,16 @@ impl Render for Workspace {
                                     );
                                 }
                                 WorkspaceResizeDrag::ColumnSplit {
+                                    subtitle_editor,
                                     start_x,
                                     start_width,
                                 } => {
-                                    view.column_split = Some(
-                                        (start_width + f32::from(event.position.x - start_x))
-                                            .max(280.),
-                                    );
+                                    let split = if subtitle_editor {
+                                        &mut view.subtitle_split
+                                    } else {
+                                        &mut view.column_split
+                                    };
+                                    *split = Some(start_width + f32::from(event.position.x - start_x));
                                 }
                                 WorkspaceResizeDrag::SubtitleColumn {
                                     column,
@@ -10535,15 +10582,30 @@ impl Render for Workspace {
             .overflow_hidden();
         if self.active_panel == Panel::Subtitles {
             let show_video = self.show_video && !self.video_popped;
-            // Two columns need room for the preview beside the editor: below
-            // 1080 logical pixels the preview stacks under the waveform.
-            let side_by_side = show_video && f32::from(window.viewport_size().width) >= 1080.;
+            let viewport = window.viewport_size();
+            let width = f32::from(viewport.width);
+            let wide = width >= 1080.;
+            let side_by_side = show_video && wide;
+            let split_editor = self.show_audio
+                && !self.show_video
+                && wide
+                && viewport.width >= viewport.height
+                && window.display(cx).is_none_or(|display| {
+                    let size = display.bounds().size;
+                    size.width >= size.height
+                });
             let sidebar = if self.detached.is_some() { 0. } else { sidebar_width };
-            let body_width = (f32::from(window.viewport_size().width) - sidebar - 48.).max(320.);
-            let column_width = self
-                .column_split
-                .unwrap_or((body_width - 12.) / 2.)
-                .clamp(280., (body_width - 280.).max(280.));
+            let body_width = (width - sidebar - 48.).max(320.);
+            let column_width = if split_editor {
+                let split_width = width - sidebar - 28.; // Padding, two gaps and divider.
+                self.subtitle_split
+                    .unwrap_or(split_width * 0.55)
+                    .clamp(420., (split_width - 500.).max(420.))
+            } else {
+                self.column_split
+                    .unwrap_or((body_width - 12.) / 2.)
+                    .clamp(280., (body_width - 280.).max(280.))
+            };
             // The inspector stacks under the editor, so there is no side rail
             // to size or drag any more.
             let properties_rail: Option<f32> = None;
@@ -10571,29 +10633,41 @@ impl Render for Workspace {
                         cx.notify();
                     }),
                 );
-            let column_handle = div()
-                .id("workspace-column-resize-handle")
-                .aria_label("调整视频与字幕列表宽度")
-                .role(gpui_kit::Role::Splitter)
-                .w(px(4.))
-                .h_full()
-                .flex_shrink_0()
-                .v_flex()
-                .items_center()
-                .justify_center()
-                .cursor_col_resize()
-                .child(div().h(px(48.)).w(px(3.)).rounded(px(2.)).bg(grip))
-                .on_mouse_down(
-                    gpui_kit::MouseButton::Left,
-                    cx.listener(move |view, event: &gpui_kit::MouseDownEvent, _, cx| {
-                        view.layout_drag = Some(WorkspaceResizeDrag::ColumnSplit {
-                            start_x: event.position.x,
-                            start_width: column_width,
-                        });
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                );
+            let mut column_handle = (side_by_side || split_editor).then(|| {
+                div()
+                    .id(if split_editor {
+                        "subtitle-editor-list-column-handle"
+                    } else {
+                        "workspace-column-resize-handle"
+                    })
+                    .aria_label(if split_editor {
+                        "调整文本编辑与字幕列表宽度"
+                    } else {
+                        "调整视频与字幕列表宽度"
+                    })
+                    .role(gpui_kit::Role::Splitter)
+                    .w(px(4.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .v_flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_col_resize()
+                    .child(div().h(px(48.)).w(px(3.)).rounded(px(2.)).bg(grip))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(move |view, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            view.layout_drag = Some(WorkspaceResizeDrag::ColumnSplit {
+                                subtitle_editor: split_editor,
+                                start_x: event.position.x,
+                                start_width: column_width,
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+            });
             let line_text = self.timed_line_text();
             let audio_strip = self
                 .audio
@@ -10637,13 +10711,11 @@ impl Render for Workspace {
                 }
                 columns = columns.child(left);
                 if side_by_side {
-                    columns = columns.child(column_handle);
+                    columns = columns.children(column_handle.take());
                 }
             }
             columns = columns.child({
-                // The editor and the subtitle list are one region: they share
-                // a single outline so the highlight says which area owns the
-                // keyboard, not which card was clicked last.
+                let editor_split = column_handle.map(|handle| (column_width, handle));
                 let p = crate::workspace_theme::Palette::current(cx);
                 let focused = focus_area == KeyFocus::Grid;
                 div()
@@ -10651,11 +10723,13 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_hidden()
-                    .rounded(px(crate::workspace_theme::RADIUS_LG))
-                    .border_1()
-                    .border_color(if focused { p.accent } else { p.border })
-                    .child(self.render_subtitle_panel(properties_rail, focused, cx))
+                    .when(!split_editor, |card| {
+                        card.overflow_hidden()
+                            .rounded(px(crate::workspace_theme::RADIUS_LG))
+                            .border_1()
+                            .border_color(if focused { p.accent } else { p.border })
+                    })
+                    .child(self.render_subtitle_panel(properties_rail, editor_split, focused, cx))
             });
             if !side_by_side {
                 columns = columns.flex_col();

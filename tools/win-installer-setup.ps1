@@ -13,7 +13,8 @@ param (
   [ValidateNotNullOrEmpty()]
   [string]$DepCtrlVersion = "0.8.1",
   # Skip compiling translations, to package without a Meson build tree
-  [switch]$NoBuild
+  [switch]$NoBuild,
+  [switch]$PrepareOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,9 +28,51 @@ if (!(Test-Path $DepsDir)) {
 $Env:BUILD_ROOT = $BuildRoot
 $Env:SOURCE_ROOT = $SourceRoot
 
-$GitHeaders = @{}
-if (Test-Path 'Env:GITHUB_TOKEN') {
-	$GitHeaders = @{ 'Authorization' = 'Bearer ' + $Env:GITHUB_TOKEN }
+function Get-Sha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        try {
+            [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $hasher.Dispose()
+    }
+}
+
+function Save-InstallerDownload {
+	param([string]$Url, [string]$Destination, [string]$Sha256)
+	$partial = "$Destination.part"
+	try {
+		for ($attempt = 1; ; $attempt++) {
+			try {
+				Invoke-WebRequest $Url -OutFile $partial -UseBasicParsing -TimeoutSec 120
+				break
+			} catch {
+				$exception = $_.Exception
+				$status = [int]$exception.Response.StatusCode
+				$transient = $status -in 408, 429 -or ($status -ge 500 -and $status -lt 600)
+				if (!$status) {
+					$transient = ($exception -is [Net.WebException] -and $exception.Status -in @(
+						'ConnectFailure', 'ConnectionClosed', 'KeepAliveFailure', 'ReceiveFailure', 'SendFailure', 'Timeout'
+					)) -or $exception -is [OperationCanceledException]
+				}
+				if (!$transient -or $attempt -eq 3) { throw }
+				Write-Warning "Download attempt $attempt failed for $Url. $($exception.Message) Retrying."
+				Start-Sleep -Seconds (2 * $attempt)
+			}
+		}
+		if ($Sha256) {
+			$actual = Get-Sha256 $partial
+			if ($actual -ne $Sha256) { throw "SHA256 for $Url is $actual, expected $Sha256" }
+		}
+		Move-Item -LiteralPath $partial -Destination $Destination -Force
+	} finally {
+		Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+	}
 }
 
 # DependencyControl
@@ -56,7 +99,7 @@ if ((Get-CachedDepCtrlVersion $DepCtrlDir) -ne $DepCtrlVersion) {
 
 	try {
 		New-Item -ItemType Directory -Path $depCtrlStagingDir | Out-Null
-		Invoke-WebRequest $depCtrlUrl -OutFile $depCtrlZip -UseBasicParsing
+		Save-InstallerDownload $depCtrlUrl $depCtrlZip
 		7z x $depCtrlZip "-o$depCtrlStagingDir"
 		if ($LASTEXITCODE -ne 0) {
 			throw "Failed to extract DependencyControl (7z exited with code $LASTEXITCODE)"
@@ -85,39 +128,12 @@ if ((Get-CachedDepCtrlVersion $DepCtrlDir) -ne $DepCtrlVersion) {
 	Write-Host "DependencyControl v$DepCtrlVersion already cached at $DepCtrlDir"
 }
 
-# Avisynth
-# $AviSynthDir = Join-Path $DepsDir "AviSynthPlus64"
-# if (!(Test-Path $AviSynthDir)) {
-# 	$avsReleases = Invoke-WebRequest "https://api.github.com/repos/AviSynth/AviSynthPlus/releases/latest" -Headers $GitHeaders -UseBasicParsing | ConvertFrom-Json
-# 	$avsUrl = $avsReleases.assets[0].browser_download_url
-# 	$avsArchive = Join-Path $DepsDir "AviSynthPlus.7z"
-# 	Invoke-WebRequest $avsUrl -OutFile $avsArchive -UseBasicParsing
-# 	7z x $avsArchive "-o$DepsDir"
-# 	Rename-Item (Join-Path $DepsDir (Get-ChildItem -Path $DepsDir -Filter "AviSynthPlus_*" -Directory).Name) $AviSynthDir
-# 	Remove-Item $avsArchive
-# }
-
 # Aegisub ships the official Windows LGPL libmpv build beside its executables.
 # Pin a stable release and verify both the archive and the DLL.
 $LibmpvVersion = 'v0.42.0'
 $LibmpvPins = @{
     x64   = @{ Target = 'x86_64'; Sha256 = '8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce'; DllSha256 = '94fb87247732c59915cd59808bc582e843a71c22214b7b6c1e5563aa8149cef4'; Machine = 0x8664 }
     arm64 = @{ Target = 'aarch64'; Sha256 = 'e5092a8ec0878127fcac2c33d15c566c569bd9dcf13cee4829ae91a2770abbcb'; DllSha256 = 'e2279bc2f05e1a7fb834159ba05527f1cf3d03f66646cbfde50bd1742515a28a'; Machine = 0xAA64 }
-}
-
-function Get-Sha256 {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $hasher = [Security.Cryptography.SHA256]::Create()
-    try {
-        $stream = [IO.File]::OpenRead($Path)
-        try {
-            [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
-        } finally {
-            $stream.Dispose()
-        }
-    } finally {
-        $hasher.Dispose()
-    }
 }
 
 function Get-PeMachine {
@@ -156,11 +172,7 @@ if (!$libmpvReady) {
     $LibmpvArchive = Join-Path $LibmpvDir $LibmpvName
     $LibmpvStage = Join-Path $LibmpvDir "stage"
     try {
-        Invoke-WebRequest $LibmpvUrl -OutFile $LibmpvArchive -UseBasicParsing
-        $archiveSha = Get-Sha256 $LibmpvArchive
-        if ($archiveSha -ne $LibmpvPin.Sha256) {
-            throw "libmpv archive SHA256 is $archiveSha, expected $($LibmpvPin.Sha256)"
-        }
+        Save-InstallerDownload $LibmpvUrl $LibmpvArchive $LibmpvPin.Sha256
         7z x $LibmpvArchive "-o$LibmpvStage" -y | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to extract libmpv (7z exited with code $LASTEXITCODE)"
@@ -175,8 +187,8 @@ if (!$libmpvReady) {
             throw "libmpv-2.dll SHA256 is $dllSha, expected $($LibmpvPin.DllSha256)"
         }
         foreach ($version in @('LGPLv3', 'GPLv3')) {
-            Invoke-WebRequest "https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.0.2/COPYING.$version" `
-                -OutFile (Join-Path $LibmpvStage "LICENSE.$version") -UseBasicParsing
+            Save-InstallerDownload "https://raw.githubusercontent.com/FFmpeg/FFmpeg/n8.0.2/COPYING.$version" `
+                (Join-Path $LibmpvStage "LICENSE.$version")
         }
         foreach ($name in $LibmpvLicenses.Keys) {
             $licenseActual = Get-Sha256 (Join-Path $LibmpvStage $name)
@@ -190,7 +202,7 @@ if (!$libmpvReady) {
         Set-Content -LiteralPath (Join-Path $LibmpvDir "PROVENANCE.txt") -Value @(
             "libmpv ($Architecture)"
             "Source: $LibmpvUrl"
-            "Archive SHA256: $archiveSha"
+            "Archive SHA256: $($LibmpvPin.Sha256)"
             "libmpv-2.dll SHA256: $dllSha"
             "Release and source: https://github.com/mpv-player/mpv/releases/tag/$LibmpvVersion"
             "Build recipe: https://github.com/mpv-player/mpv/blob/$LibmpvVersion/ci/build-mingw64-full.sh"
@@ -207,46 +219,72 @@ if (!$libmpvReady) {
 }
 
 # VSFilter
-$VSFilterDir = Join-Path $DepsDir "VSFilter"
-if ($Architecture -eq 'x64' -and !(Test-Path $VSFilterDir)) {
-	New-Item -ItemType Directory -Path $VSFilterDir | Out-Null
-	$vsFilterReleases = Invoke-WebRequest "https://api.github.com/repos/pinterf/xy-VSFilter/releases/latest" -Headers $GitHeaders -UseBasicParsing | ConvertFrom-Json
-	$vsFilterUrl = $vsFilterReleases.assets[0].browser_download_url
-	$vsFilterArchive = Join-Path $VSFilterDir "VSFilter.7z"
-	Invoke-WebRequest $vsFilterUrl -OutFile $vsFilterArchive -UseBasicParsing
-	7z x $vsFilterArchive "-o$VSFilterDir"
-	Remove-Item $vsFilterArchive
+if ($Architecture -eq 'x64') {
+	$vsFilterUrl = 'https://github.com/pinterf/xy-VSFilter/releases/download/3.2.0.810/xyVSFilterSubFilter-pfmod-3.2.0.810.7z'
+	$vsFilterArchiveSha = '742202308b27e94b016877fe4f4637ab810d5319b2e633bce950b2ed53113ebd'
+	$vsFilterDllSha = 'b304c9849db63e6632487506a133698bc41465dee51a439e80d53b2b28507dd4'
+	$vsFilterDllDir = Join-Path $DepsDir 'VSFilter\x64'
+	$vsFilterDll = Join-Path $vsFilterDllDir 'VSFilter.dll'
+	if (!(Test-Path -LiteralPath $vsFilterDll -PathType Leaf) -or (Get-Sha256 $vsFilterDll) -ne $vsFilterDllSha) {
+		$stage = Join-Path $DepsDir ('VSFilter-' + [guid]::NewGuid().ToString('N'))
+		New-Item -ItemType Directory -Path $stage | Out-Null
+		try {
+			$archive = Join-Path $stage 'VSFilter.7z'
+			Save-InstallerDownload $vsFilterUrl $archive $vsFilterArchiveSha
+			7z x $archive "-o$stage" -y | Out-Null
+			if ($LASTEXITCODE -ne 0) { throw "Failed to extract VSFilter (7z exited with code $LASTEXITCODE)" }
+			$stagedDll = Join-Path $stage 'x64\VSFilter.dll'
+			if ((Get-Sha256 $stagedDll) -ne $vsFilterDllSha) { throw 'VSFilter.dll SHA256 mismatch' }
+			New-Item -ItemType Directory -Path $vsFilterDllDir -Force | Out-Null
+			Copy-Item -LiteralPath $stagedDll -Destination $vsFilterDll -Force
+		} finally {
+			Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+		}
+	}
 }
 
 # VC++ redistributable
 $RedistDir = Join-Path $DepsDir "VC_redist"
 $RedistName = "VC_redist.$Architecture.exe"
 $RedistPath = Join-Path $RedistDir $RedistName
-if (!(Test-Path $RedistPath)) {
+if (!(Test-Path -LiteralPath $RedistPath -PathType Leaf)) {
 	New-Item -ItemType Directory -Path $RedistDir -Force | Out-Null
-	Invoke-WebRequest "https://aka.ms/vs/17/release/$RedistName" -OutFile $RedistPath -UseBasicParsing
+	Save-InstallerDownload "https://aka.ms/vs/17/release/$RedistName" $RedistPath
 }
 
 # Dictionaries
 $DictionariesDir = Join-Path $DepsDir "dictionaries"
-if (!(Test-Path $DictionariesDir)) {
-	New-Item -ItemType Directory -Path $DictionariesDir | Out-Null
-	Invoke-WebRequest https://raw.githubusercontent.com/TypesettingTools/Aegisub-dictionaries/master/dicts/en_US.aff -OutFile (Join-Path $DictionariesDir "en_US.aff") -UseBasicParsing
-	Invoke-WebRequest https://raw.githubusercontent.com/TypesettingTools/Aegisub-dictionaries/master/dicts/en_US.dic -OutFile (Join-Path $DictionariesDir "en_US.dic") -UseBasicParsing
+$DictionaryBaseUrl = 'https://raw.githubusercontent.com/TypesettingTools/Aegisub-dictionaries/6d792f04521b3ac8823c8e8972fcfd757342da4d/dicts'
+$Dictionaries = @{
+	'en_US.aff' = '1d1a827ce91d9eb061d5954ba325f8a538b386bd70704af431fbaac1c8e9623a'
+	'en_US.dic' = 'b88263b1637b124d516dd3518a83a19e91dc73db6bf30d05e3aceb30e6ff4604'
+}
+New-Item -ItemType Directory -Path $DictionariesDir -Force | Out-Null
+foreach ($name in $Dictionaries.Keys) {
+	$path = Join-Path $DictionariesDir $name
+	if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Sha256 $path) -ne $Dictionaries[$name]) {
+		Save-InstallerDownload "$DictionaryBaseUrl/$name" $path $Dictionaries[$name]
+	}
 }
 
 # Installer localization
 $LangsDir = Join-Path $DepsDir "innosetup-langs"
-if (!(Test-Path $LangsDir)) {
-	New-Item -ItemType Directory -Path $LangsDir | Out-Null
-	$LangBaseUrl = "https://raw.github.com/jrsoftware/issrc/is-6_7_3/Files/Languages/Unofficial"
-	$Languages = @(
-		'Greek', 'Basque', 'Galician', 'Indonesian',
-		'SerbianCyrillic', 'SerbianLatin', 'ChineseSimplified', 'ChineseTraditional'
-	)
-	foreach ($lang in $Languages) {
-		Invoke-WebRequest "$LangBaseUrl/$lang.isl" -OutFile (Join-Path $LangsDir "$lang.isl") -UseBasicParsing
+New-Item -ItemType Directory -Path $LangsDir -Force | Out-Null
+$LangBaseUrl = 'https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_3/Files/Languages/Unofficial'
+$Languages = @(
+	'Greek', 'Basque', 'Galician', 'Indonesian',
+	'SerbianCyrillic', 'SerbianLatin', 'ChineseSimplified', 'ChineseTraditional'
+)
+foreach ($lang in $Languages) {
+	$path = Join-Path $LangsDir "$lang.isl"
+	if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+		Save-InstallerDownload "$LangBaseUrl/$lang.isl" $path
 	}
+}
+
+if ($PrepareOnly) {
+	Write-Host "Windows installer dependencies ($Architecture) ready at $DepsDir"
+	return
 }
 
 # Aegisub localization
