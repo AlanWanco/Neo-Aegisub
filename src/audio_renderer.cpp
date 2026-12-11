@@ -36,6 +36,7 @@
 #include <libaegisub/audio/provider.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 	template<typename T>
@@ -155,7 +156,7 @@ void AudioRenderer::ResetBlockCount()
 size_t AudioRenderer::NumBlocks(const int64_t samples) const
 {
 	const double duration = samples * 1000.0 / provider->GetSampleRate();
-	return static_cast<size_t>(duration / pixel_ms / cache_bitmap_width);
+	return static_cast<size_t>(std::ceil(duration / pixel_ms / cache_bitmap_width));
 }
 
 AudioCanvas const &AudioRenderer::GetCachedCanvas(const int i, const AudioRenderingStyle style)
@@ -175,15 +176,14 @@ AudioCanvas const &AudioRenderer::GetCachedCanvas(const int i, const AudioRender
 	return canvas;
 }
 
-void AudioRenderer::Render(AudioCanvas &canvas, const int start, const AudioRenderingStyle style)
+int64_t AudioRenderer::Render(AudioCanvas &canvas, const int start, const AudioRenderingStyle style)
 {
 	assert(start >= 0);
 
-	if (!provider) return;
-	if (!renderer) return;
+	if (!provider || !renderer) return 0;
 
 	const int length = canvas.Width();
-	if (length <= 0) return;
+	if (length <= 0) return 0;
 
 	// One past last absolute pixel strip to render
 	const int end = start + length;
@@ -191,8 +191,16 @@ void AudioRenderer::Render(AudioCanvas &canvas, const int start, const AudioRend
 	const int firstbitmap = start / cache_bitmap_width;
 	// And the offset in it to start its use at
 	const int firstbitmapoffset = start % cache_bitmap_width;
-	// The last bitmap required
-	const int lastbitmap = std::min<int>(end / cache_bitmap_width, NumBlocks(provider->GetDecodedSamples()) - 1);
+	const auto total_samples = provider->GetNumSamples();
+	const auto decoded = provider->GetDecodedSamples();
+	const auto lookahead = renderer->SampleLookahead();
+	const int last_requested = std::min((end - 1) / cache_bitmap_width,
+		static_cast<int>(NumBlocks(total_samples)) - 1);
+	// Only cache blocks whose samples (including FFT lookahead) are ready.
+	const double samples_per_block = cache_bitmap_width * pixel_ms * provider->GetSampleRate() / 1000.0;
+	const int ready_blocks = decoded >= total_samples ? last_requested + 1 :
+		static_cast<int>(std::max<int64_t>(0, decoded - lookahead) / samples_per_block);
+	const int lastbitmap = std::min(last_requested, ready_blocks - 1);
 
 	// Blocks are drawn one after another, clipped by the canvas itself.
 	int x = -firstbitmapoffset;
@@ -212,6 +220,9 @@ void AudioRenderer::Render(AudioCanvas &canvas, const int start, const AudioRend
 		renderer->AgeCache(cache_renderer_maxsize);
 		needs_age = false;
 	}
+	if (last_requested < firstbitmap || lastbitmap == last_requested) return 0;
+	return std::min(total_samples,
+		static_cast<int64_t>(std::ceil((last_requested + 1) * samples_per_block)) + lookahead);
 }
 
 void AudioRenderer::Invalidate()

@@ -28,6 +28,7 @@ public:
     ~Audio();
     uint64_t Epoch() const;
     uint64_t RenderRevision() const;
+    int64_t DecodedSamples() const;
     std::string Snapshot();
     void RenderAsync(json::Object const& request, std::function<void(RawReply)> done);
     std::string Interact(json::Object const& request);

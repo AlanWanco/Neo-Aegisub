@@ -226,13 +226,14 @@ struct Audio::Impl {
 					int const first_pixel = static_cast<int>(static_cast<int64_t>(job.start) * job.width / job.span);
 					AudioCanvas canvas;
 					canvas.Reset(job.width, job.height);
-					renderer.Render(canvas, first_pixel, AudioStyle_Normal);
+					auto const decode_until = renderer.Render(canvas, first_pixel, AudioStyle_Normal);
 					std::vector<unsigned char> pixels(canvas.Data(), canvas.Data() + canvas.Size());
 					json::Object result;
 					result["ok"] = true;
 					result["loaded"] = true;
 					result["epoch"] = static_cast<int64_t>(job.epoch);
 					result["render_revision"] = static_cast<int64_t>(job.render_revision);
+					result["decode_until"] = decode_until;
 					result["width"] = static_cast<int64_t>(job.width);
 					result["height"] = static_cast<int64_t>(job.height);
 					result["pixel_format"] = std::string("bgra8");
@@ -276,6 +277,7 @@ struct Audio::Impl {
 		auto provider = context->project->AudioProvider();
 		result["duration"] = provider ? static_cast<int64_t>(std::min<int64_t>(provider->GetNumSamples() * 1000 / provider->GetSampleRate(), std::numeric_limits<int>::max() - 1)) : 0;
 		result["decoded"] = provider ? static_cast<int64_t>(provider->GetDecodedSamples() * 1000 / provider->GetSampleRate()) : 0;
+		result["decoded_samples"] = provider ? provider->GetDecodedSamples() : 0;
 		result["playing"] = context->audioController->IsPlaying();
 		result["position"] = context->audioController->GetPlaybackPosition();
 		result["rate"] = context->audioController->GetPlaybackRate();
@@ -370,6 +372,10 @@ Audio::~Audio() = default;
 
 uint64_t Audio::Epoch() const { return impl->epoch; }
 uint64_t Audio::RenderRevision() const { return impl->render_revision; }
+int64_t Audio::DecodedSamples() const {
+	auto provider = impl->context->project->AudioProvider();
+	return provider ? provider->GetDecodedSamples() : 0;
+}
 std::string Audio::Snapshot() { return encode(impl->State()); }
 
 void Audio::RenderAsync(json::Object const& request, std::function<void(RawReply)> done) {

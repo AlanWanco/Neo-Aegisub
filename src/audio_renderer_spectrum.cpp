@@ -331,11 +331,18 @@ void AudioSpectrumRenderer::Render(AudioCanvas &canvas, int start, AudioRenderin
 		bin_cur = bin_nxt;
 	}
 
+	const auto samples = provider->GetNumSamples();
+	const double samples_per_pixel = pixel_ms * sample_rate / 1000;
 	// ax = absolute x, absolute to the virtual spectrum bitmap
 	for (int ax = start; ax < end; ++ax)
 	{
 		// Derived audio data
-		size_t block_index = (size_t)(ax * pixel_ms * provider->GetSampleRate() / 1000) >> derivation_dist;
+		const auto sample = static_cast<int64_t>(ax * samples_per_pixel);
+		if (sample >= samples) {
+			RenderBlank(canvas, ax - start, end - ax, style);
+			break;
+		}
+		size_t block_index = static_cast<size_t>(sample) >> derivation_dist;
 		float *power = &cache->Get(block_index);
 
 		// Prepare canvas writing

@@ -441,6 +441,8 @@ struct PlaybackSnapshot {
     #[serde(default)]
     audio_render_revision: u64,
     #[serde(default)]
+    audio_decoded_samples: i64,
+    #[serde(default)]
     audio_start: i64,
     #[serde(default)]
     audio_end: i64,
@@ -2256,13 +2258,18 @@ impl Workspace {
             self.snapshot.audio.start = playback.audio_start;
             self.snapshot.audio.end = playback.audio_end;
         }
+        let more_audio_decoded = playback.audio_epoch == self.snapshot.audio.epoch
+            && playback.audio_decoded_samples > self.snapshot.audio.decoded_samples;
+        if more_audio_decoded {
+            self.snapshot.audio.decoded_samples = playback.audio_decoded_samples;
+        }
         self.audio.sync_playback(&self.snapshot.audio, cx);
         let scrolled = self.audio.follow_playback(&self.snapshot.audio);
         if scrolled {
             self.audio.sync_viewport(cx);
-            if self.active_panel == Panel::Subtitles {
-                self.refresh_audio(cx);
-            }
+        }
+        if (scrolled || more_audio_decoded) && self.active_panel == Panel::Subtitles {
+            self.refresh_audio(cx);
         }
         // Repaint only when a visible playback value changes.
         if self.snapshot.frame != frame
@@ -5588,10 +5595,6 @@ impl Workspace {
                 });
             }).detach();
         }
-        let cached = &self.audio.tiles;
-        self.audio
-            .tile_inflight
-            .retain(|key| !cached.iter().any(|tile| tile.key == *key));
         let sent = self.audio.tile_inflight.len();
         if sent >= TILE_INFLIGHT_LIMIT {
             return;
@@ -5619,7 +5622,7 @@ impl Workspace {
             .audio
             .wanted_tiles(epoch, revision, self.snapshot.audio.duration, height, width)
             .into_iter()
-            .filter(|key| self.audio.cached_tile(key).is_none())
+            .filter(|key| self.audio.needs_tile(key, self.snapshot.audio.decoded_samples))
             .filter(|key| !self.audio.tile_inflight.contains(key))
             .collect();
         // Visible slices first, nearest the centre of the view first; the spare
@@ -5638,6 +5641,9 @@ impl Workspace {
                     .audio_render(json!({"op":"audio_render", "start":key.start(), "span":key.span, "mode":key.mode, "gain":key.gain, "width":key.width, "height":key.height}))
                     .await
                     .and_then(|(reply, pixels)| {
+                        if (reply.state.epoch, reply.state.render_revision) != (key.epoch, key.revision) {
+                            return Ok(None);
+                        }
                         if i64::from(reply.width) != key.width || i64::from(reply.height) != key.height {
                             return Err(anyhow!(
                                 "audio render came back {}x{} for a {}x{} request",
@@ -5647,10 +5653,10 @@ impl Workspace {
                                 key.height
                             ));
                         }
-                        let (epoch, revision) = (reply.state.epoch, reply.state.render_revision);
                         let start = reply.view_start.round() as i64;
+                        let decode_until = reply.decode_until;
                         let image = reply.into_render_image(pixels)?;
-                        Ok((epoch, revision, start, image))
+                        Ok(Some((start, decode_until, image)))
                     });
                 let _ = weak.update(cx, |view, cx| {
                     view.audio.tile_inflight.retain(|pending| *pending != key);
@@ -5659,16 +5665,14 @@ impl Workspace {
                         // A slice is drawn where the host actually started it,
                         // so one that lands after the view moved on is still
                         // useful the next time that stretch of time shows up.
-                        Ok((epoch, revision, start, image))
-                            if epoch == view.snapshot.audio.epoch
-                                && revision == view.snapshot.audio.render_revision =>
+                        Ok(Some((start, decode_until, Some(image))))
+                            if key.epoch == view.snapshot.audio.epoch
+                                && key.revision == view.snapshot.audio.render_revision =>
                         {
-                            if let Some(image) = image {
-                                redraw = key.mode == view.audio.mode
-                                    && start < view.audio.view_start + view.audio.span
-                                    && start + key.span > view.audio.view_start;
-                                view.audio.store_tile(key, start, image, cx);
-                            }
+                            redraw = key.mode == view.audio.mode
+                                && start < view.audio.view_start + view.audio.span
+                                && start + key.span > view.audio.view_start;
+                            view.audio.store_tile(key, start, decode_until, image, cx);
                             view.refresh_audio(cx);
                         }
                         // Stale generation: ignored, but the queue keeps moving.
@@ -10314,9 +10318,10 @@ impl Render for Workspace {
                 workspace_theme::apply(cx);
             }
         }
+        let show_audio = self.show_audio || self.video_popped;
         self.audio.set_cursor_visible(
             self.active_panel == Panel::Subtitles
-                && self.show_audio
+                && show_audio
                 && self.notices.is_empty()
                 && self.snapshot.progress.is_none()
                 && self.script_dialog.is_none()
@@ -10333,14 +10338,6 @@ impl Render for Workspace {
             window, cx);
         let focus_area = self.focus_area(window, cx);
         self.sync_native_video(window, cx);
-        // A track whose measured size changed is requested again at its new
-        // raster size. The bounds read here were measured by the previous paint.
-        let track = *self.audio.bounds.borrow();
-        let track_size = (f32::from(track.size.width), f32::from(track.size.height));
-        if track_size != self.audio.last_track {
-            self.audio.last_track = track_size;
-            self.refresh_audio(cx);
-        }
         if let Some(line) = self
             .snapshot
             .lines
@@ -10586,8 +10583,8 @@ impl Render for Workspace {
             let width = f32::from(viewport.width);
             let wide = width >= 1080.;
             let side_by_side = show_video && wide;
-            let split_editor = self.show_audio
-                && !self.show_video
+            let split_editor = show_audio
+                && !show_video
                 && wide
                 && viewport.width >= viewport.height
                 && window.display(cx).is_none_or(|display| {
@@ -10668,22 +10665,6 @@ impl Render for Workspace {
                     )
                     .into_any_element()
             });
-            let line_text = self.timed_line_text();
-            let audio_strip = self
-                .audio
-                .render_compact(
-                    &self.snapshot.audio,
-                    self.snapshot.video,
-                    &self.snapshot.appearance,
-                    self.audio_panel_height,
-                    focus_area == KeyFocus::Audio,
-                    &line_text,
-                    cx,
-                )
-                .into_any_element();
-            let player = self
-                .render_player(window, side_by_side, focus_area == KeyFocus::Video, cx)
-                .into_any_element();
             let mut columns = div()
                 .h_flex()
                 .items_stretch()
@@ -10691,7 +10672,7 @@ impl Render for Workspace {
                 .min_w_0()
                 .min_h_0()
                 .gap_1();
-            if self.show_audio || show_video {
+            if show_audio || show_video {
                 let mut left = div()
                     .v_flex()
                     .when(side_by_side, |column| {
@@ -10701,13 +10682,29 @@ impl Render for Workspace {
                     .min_w_0()
                     .min_h_0()
                     .gap_0p5();
-                if self.show_audio {
-                    left = left.child(audio_strip).child(audio_handle);
+                if show_audio {
+                    let line_text = self.timed_line_text();
+                    left = left
+                        .child(self.audio.render_compact(
+                            &self.snapshot.audio,
+                            self.snapshot.video,
+                            &self.snapshot.appearance,
+                            self.audio_panel_height,
+                            focus_area == KeyFocus::Audio,
+                            &line_text,
+                            cx,
+                        ))
+                        .child(audio_handle);
                 }
                 if show_video {
                     // No handle under the preview: it fills whatever the audio
                     // strip leaves, so there is no height to trade.
-                    left = left.child(player);
+                    left = left.child(self.render_player(
+                        window,
+                        side_by_side,
+                        focus_area == KeyFocus::Video,
+                        cx,
+                    ));
                 }
                 columns = columns.child(left);
                 if side_by_side {

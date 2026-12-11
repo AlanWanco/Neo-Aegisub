@@ -143,7 +143,8 @@ public:
 	/// @param canvas Canvas to draw to; its width is the number of pixels to render
 	/// @param start  First pixel from beginning of the audio stream to render
 	/// @param style  Style to render audio in
-	void Render(AudioCanvas &canvas, int start, AudioRenderingStyle style);
+	/// @return Decoded sample count needed to complete the image, or zero if complete.
+	int64_t Render(AudioCanvas &canvas, int start, AudioRenderingStyle style);
 
 	/// @brief Invalidate all cached data
 	void Invalidate();
@@ -198,6 +199,9 @@ public:
 
 	/// @brief Change vertical zoom
 	void SetAmplitudeScale(float amplitude_scale);
+
+	/// Extra samples beyond a rendered block needed by the renderer.
+	virtual int64_t SampleLookahead() const { return 0; }
 
 	/// @brief Age any caches the renderer might keep
 	virtual void AgeCache([[maybe_unused]] size_t max_size) { }

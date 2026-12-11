@@ -59,6 +59,8 @@ pub struct AudioState {
     #[serde(default)]
     pub duration: i64,
     #[serde(default)]
+    pub decoded_samples: i64,
+    #[serde(default)]
     pub playing: bool,
     #[serde(default)]
     pub position: i64,
@@ -153,6 +155,8 @@ pub struct AudioImage {
     pub state: AudioState,
     #[serde(default)]
     pub view_start: f64,
+    #[serde(default)]
+    pub decode_until: i64,
     pub width: u32,
     pub height: u32,
     pub pixel_format: String,
@@ -251,6 +255,7 @@ pub struct AudioTile {
     pub key: TileKey,
     pub image: Arc<RenderImage>,
     pub start: i64,
+    decode_until: i64,
 }
 
 /// Slices kept decoded at once. A tile is about a quarter of the viewport, so
@@ -656,8 +661,6 @@ pub struct AudioPanel {
     pub drag_preview: Option<(i64, i64)>,
     pub pan_drag: Option<PanDrag>,
     hover_x: Option<Pixels>,
-    /// Track size (width, height) the last refresh ran for, so a resize triggers one.
-    pub last_track: (f32, f32),
 }
 
 impl AudioPanel {
@@ -687,7 +690,6 @@ impl AudioPanel {
             drag_preview: None,
             pan_drag: None,
             hover_x: None,
-            last_track: (0., 0.),
         }
     }
 
@@ -938,11 +940,10 @@ impl AudioPanel {
             .collect()
     }
 
-    pub fn cached_tile(&self, key: &TileKey) -> Option<&Arc<RenderImage>> {
-        self.tiles
-            .iter()
-            .find(|tile| tile.key == *key)
-            .map(|tile| &tile.image)
+    pub fn needs_tile(&self, key: &TileKey, decoded_samples: i64) -> bool {
+        self.tiles.iter().find(|tile| tile.key == *key).is_none_or(|tile| {
+            tile.decode_until > 0 && decoded_samples >= tile.decode_until
+        })
     }
 
     /// Keeps a freshly rendered slice and, once the cache is over its limit,
@@ -952,16 +953,18 @@ impl AudioPanel {
         &mut self,
         key: TileKey,
         start: i64,
+        decode_until: i64,
         image: Arc<RenderImage>,
         cx: &mut Context<Workspace>,
     ) {
         if let Some(slot) = self.tiles.iter_mut().find(|tile| tile.key == key) {
             let old = std::mem::replace(&mut slot.image, image);
             slot.start = start;
+            slot.decode_until = decode_until;
             cx.drop_image(old, None);
             return;
         }
-        self.tiles.push(AudioTile { key, image, start });
+        self.tiles.push(AudioTile { key, image, start, decode_until });
         let center = self.view_start + self.span / 2;
         while self.tiles.len() > TILE_CACHE_LIMIT {
             let worst = self
@@ -1269,6 +1272,7 @@ impl AudioPanel {
                 })
         });
         let bounds = self.bounds.clone();
+        let workspace = cx.weak_entity();
         // The rendered waveform image is drawn for a dark display, so keep the
         // dark track once audio exists and follow the theme while it is empty.
         let graph_bg: gpui_kit::Hsla = if state.loaded {
@@ -1287,8 +1291,16 @@ impl AudioPanel {
             .overflow_hidden()
             .child(
                 canvas(
-                    move |region, _, _| {
-                        *bounds.borrow_mut() = region;
+                    move |region, _, cx| {
+                        let previous = bounds.replace(region);
+                        if previous.size != region.size {
+                            cx.defer(move |cx| {
+                                let _ = workspace.update(cx, |view, cx| {
+                                    view.refresh_audio(cx);
+                                    cx.notify();
+                                });
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )

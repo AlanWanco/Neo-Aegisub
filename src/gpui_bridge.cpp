@@ -626,6 +626,7 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		    << ",\"audio_position\":" << context->audioController->GetPlaybackPosition()
 		    << ",\"audio_epoch\":" << audio.Epoch()
 		    << ",\"audio_render_revision\":" << audio.RenderRevision()
+		    << ",\"audio_decoded_samples\":" << audio.DecodedSamples()
 		    << ",\"audio_start\":" << audio_range.begin()
 		    << ",\"audio_end\":" << audio_range.end()
 		    << ",\"revision\":" << revision

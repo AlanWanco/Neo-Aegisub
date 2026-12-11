@@ -160,6 +160,8 @@ public:
 	/// @brief Render blank area
 	void RenderBlank(AudioCanvas &canvas, int x, int width, AudioRenderingStyle style) override;
 
+	int64_t SampleLookahead() const override { return int64_t{1} << derivation_size; }
+
 	/// @brief Set the derivation resolution
 	/// @param derivation_size Binary logarithm of number of samples to use in deriving frequency-power data
 	/// @param derivation_dist Binary logarithm of number of samples between the start of derivations
