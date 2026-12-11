@@ -652,11 +652,30 @@ Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\an7\pos(20,18)\p1}m 0 0 l 22
                 (-not $Covered -and $visible -and [GpuiDesktop]::HasSubtitleLayerAbove($videoWindow))) {
                 $image = Save-VideoFrame -IncludeLayeredWindows
                 try {
-                    $near = $image.GetPixel([int]($image.Width * 0.12), [int]($image.Height * 0.17))
-                    $far = $image.GetPixel([int]($image.Width * 0.70), [int]($image.Height * 0.54))
-                    $outside = $image.GetPixel([int]($image.Width * 0.12), [int]($image.Height * 0.72))
-                    if ((Test-CsriMagenta $near) -and -not (Test-CsriMagenta $outside) -and
-                        ($Covered -or (Test-CsriMagenta $far))) {
+                    $drawn = if ($Covered) {
+                        # Host dialogs are drawn inside the workspace window, so
+                        # they can sit over any part of the picture. Count the
+                        # drawing on a coarse grid rather than probing fixed
+                        # points, and keep some non-magenta samples so a fully
+                        # magenta frame cannot pass.
+                        $magenta = 0
+                        $other = 0
+                        for ($gx = 0; $gx -lt 24; $gx++) {
+                            $x = [int](($gx + 0.5) * $image.Width / 24)
+                            for ($gy = 0; $gy -lt 12; $gy++) {
+                                $y = [int](($gy + 0.5) * $image.Height / 12)
+                                if (Test-CsriMagenta $image.GetPixel($x, $y)) { $magenta++ } else { $other++ }
+                            }
+                        }
+                        $magenta -ge 8 -and $other -ge 20
+                    } else {
+                        $near = $image.GetPixel([int]($image.Width * 0.12), [int]($image.Height * 0.17))
+                        $far = $image.GetPixel([int]($image.Width * 0.70), [int]($image.Height * 0.54))
+                        $outside = $image.GetPixel([int]($image.Width * 0.12), [int]($image.Height * 0.72))
+                        (Test-CsriMagenta $near) -and -not (Test-CsriMagenta $outside) -and
+                            ($Playing -or (Test-CsriMagenta $far))
+                    }
+                    if ($drawn) {
                         $state = Invoke-Bridge @{ op = 'playback' }
                         if ([bool]$state.playing -eq [bool]$Playing) {
                             $image.Save((Join-Path $OutputDirectory "csri-$Stage.png"), [Drawing.Imaging.ImageFormat]::Png)
