@@ -88,6 +88,7 @@ MOLTENVK = {
     "url": "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar",
     "sha256": "f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e",
 }
+MOLTENVK_INSTALL_NAME = "@loader_path/libMoltenVK.dylib"
 
 LIBPLACEBO_OPTIONS = [
     "--default-library=static",
@@ -285,7 +286,7 @@ def install_moltenvk(work, arch, prefix, env):
     artifact = prefix / "lib" / "libMoltenVK.dylib"
     run(["lipo", src / "MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib",
          "-thin", arch, "-output", artifact], env)
-    run(["install_name_tool", "-id", artifact, artifact], env)
+    run(["install_name_tool", "-id", MOLTENVK_INSTALL_NAME, artifact], env)
     run(["codesign", "--force", "--sign", "-", artifact], env)
     shutil.copytree(src / "MoltenVK/include", prefix / "include", dirs_exist_ok=True)
     (prefix / "lib/pkgconfig/vulkan.pc").write_text(
@@ -362,6 +363,7 @@ def build_mpv(work, arch, prefix, env, kind, machine_text, libplacebo_key):
         "pin": MPV,
         "options": options,
         "libplacebo": libplacebo_key,
+        "moltenvk_install_name": MOLTENVK_INSTALL_NAME,
         "arch": arch,
         "deployment_target": DEPLOYMENT_TARGET,
         "machine": machine_text,
@@ -427,7 +429,7 @@ def verify_libmpv(lib, arch):
             continue
         if Path(name).name == lib.name:
             continue
-        if lib.name == "libmpv.2.dylib" and Path(name) == lib.parent / "libMoltenVK.dylib":
+        if lib.name == "libmpv.2.dylib" and name == MOLTENVK_INSTALL_NAME:
             continue
         raise SystemExit(f"{lib}: links non-system library {name}")
     log(f"verified {lib}: minos <= {DEPLOYMENT_TARGET}, only bundled/system dependencies")
