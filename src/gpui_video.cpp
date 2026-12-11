@@ -126,6 +126,8 @@ struct VideoFrames::Impl {
     agi::Context *context;
     /// Newest frame from the provider, composited with subtitles.
     std::shared_ptr<VideoFrame> latest;
+    /// Decoded only when a CSRI preview needs the picture under its own layer.
+    std::shared_ptr<VideoFrame> raw_preview;
     int latest_number = -1;
     /// Bumped whenever `latest` is replaced or dropped.
     int64_t serial = 0;
@@ -134,6 +136,7 @@ struct VideoFrames::Impl {
 
     explicit Impl(agi::Context *context) : context(context) {
         frame_connection = context->videoController->AddFrameReadyListener([this](std::shared_ptr<VideoFrame> const& frame, double, int frame_number) {
+            if (latest_number != frame_number) raw_preview.reset();
             latest = frame;
             latest_number = frame_number;
             ++serial;
@@ -141,6 +144,7 @@ struct VideoFrames::Impl {
         // A frame of the previous video must not be shown for the new one.
         provider_connection = context->project->AddVideoProviderListener([this](AsyncVideoProvider *) {
             latest.reset();
+            raw_preview.reset();
             latest_number = -1;
             ++serial;
         });
@@ -150,6 +154,7 @@ struct VideoFrames::Impl {
         frame_connection.Disconnect();
         provider_connection.Disconnect();
         latest.reset();
+        raw_preview.reset();
         latest_number = -1;
     }
 };
@@ -179,13 +184,14 @@ RawReply VideoFrames::Frame(json::Object const& request) {
     if (format != "bgra8" && format != "png")
         throw std::runtime_error("unknown video frame format");
 
-    if (variant != "display") {
+    bool const raw = variant == "raw";
+    bool const subsonly = variant == "subs";
+    bool const raw_preview = variant == "raw_preview" && format == "bgra8";
+    if (variant != "display" && !raw && !subsonly && !raw_preview)
+        throw std::runtime_error("unknown video frame variant");
+    if (subsonly || raw) {
         if (!impl->context->project->VideoProvider())
             throw std::runtime_error("no video is open");
-        bool raw = variant == "raw";
-        bool subsonly = variant == "subs";
-        if (!raw && !subsonly)
-            throw std::runtime_error("unknown video frame variant");
 
         int64_t frame_number = impl->context->videoController->GetFrameN();
         double time = impl->context->project->Timecodes().TimeAtFrame(frame_number);
@@ -212,14 +218,18 @@ RawReply VideoFrames::Frame(json::Object const& request) {
     result["pixel_format"] = format;
     result["serial"] = impl->serial;
     result["frame"] = static_cast<int64_t>(impl->latest_number);
-    auto const& frame = impl->latest;
-    if (!frame || (format == "bgra8" && since == impl->serial)) {
+    if (!impl->latest || (format == "bgra8" && since == impl->serial)) {
         result["width"] = static_cast<int64_t>(0);
         result["height"] = static_cast<int64_t>(0);
         result["byte_length"] = static_cast<int64_t>(0);
-        result["unchanged"] = !!frame;
+        result["unchanged"] = !!impl->latest;
         return {Encode(result), {}};
     }
+    if (raw_preview && !impl->raw_preview) {
+        double const time = impl->context->project->Timecodes().TimeAtFrame(impl->latest_number);
+        impl->raw_preview = impl->context->project->VideoProvider()->GetFrame(impl->latest_number, time, true);
+    }
+    auto const& frame = raw_preview ? impl->raw_preview : impl->latest;
 
     size_t const width = static_cast<size_t>(frame->width), height = static_cast<size_t>(frame->height);
     size_t const row = width * 4;
@@ -242,9 +252,7 @@ RawReply VideoFrames::Frame(json::Object const& request) {
         size_t const source = frame->flipped ? height - 1 - y : y;
         std::memcpy(pixels.data() + y * row, frame->data.data() + source * static_cast<size_t>(frame->pitch), row);
     }
-    // A video preview is opaque. Subtitle compositing may leave alpha zero
-    // inside a line's bounding box; the front end would show the card's inset
-    // colour through that rectangle. raw/subs keep their alpha for overlays.
+    // Both video previews are opaque, including pixels under a subtitle.
     for (size_t offset = 3; offset < pixels.size(); offset += 4)
         pixels[offset] = 255;
     result["width"] = static_cast<int64_t>(width);

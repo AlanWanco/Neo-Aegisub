@@ -29,8 +29,8 @@ public:
     VideoFrames& operator=(VideoFrames const&) = delete;
 
     /// Answers {"op":"video_frame", "since":N?, "variant":"display"?, "format":"bgra8"?}.
-    /// Display replies default to tightly packed BGRA8, top row first; `format:"png"`
-    /// encodes the displayed frame on demand. The raw/subs variants always return PNG.
+    /// Display and raw_preview return packed BGRA8. Display also supports PNG.
+    /// Raw and subs return PNG for copying the picture or subtitle layer.
     /// The head reports `serial`, `frame` (-1 when none), `width`, `height`,
     /// `pixel_format` and `byte_length`. Only BGRA8 previews use `since` to return
     /// an empty body with `unchanged:true`; no frame also returns an empty body.

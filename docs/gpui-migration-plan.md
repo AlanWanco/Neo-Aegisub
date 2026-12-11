@@ -446,3 +446,7 @@ GPUI 面板可逐组调整、撤回、接受当前行、分别跳过源/目标�
 2026-12-11 CSRI 字幕层的 z 序：宿主的字幕层与 mpv 的画面窗口都是无激活弹窗，系统在窗口重新显示时把它提到 z 序顶端；画面在每次覆盖层（下拉菜单、提示条、视觉工具）关闭后重新显示，层就被压到画面下面，暂停帧因此看不到字幕，而播放时反复重绘恰好让它留在最上层。层现在每次显示时把自己插到画面窗口正上方（`GetWindow(picture, GW_HWNDPREV)` 已是本层时跳过），不再依赖创建或显示顺序；macOS 的层是 GPUI 窗口的子窗口，保持空实现，mpv 侧只多暴露一个窗口句柄。
 
 验收：前端 release 构建 22.04 s 通过，33 项前端测试通过，`cargo check --target x86_64-pc-windows-gnu` 通过（仅 theme_reveal.rs 既有的两处重复声明告警）；`git diff --check` 无输出。macOS 没有 CSRI，未运行真实字幕层；Windows 行为待人工验收。
+
+2026-12-11 CSRI 字幕层只留一路上屏：此前选 CSRI 时只有暂停才让独立层出画，播放、下拉菜单和弹窗都退回宿主预合成的画面，两条路径行为不一致——菜单里能看见字幕，关掉菜单就消失，暂停时又因为另一条路径而丢失。现在位图只有一路：宿主 `gpui_subtitles.cpp` 按脚本与时码产出裁剪后的预乘 RGBA，前端 `poll_subtitle_layer` 在预览可见期间始终轮询（暂停时按 `next_change` 休眠）；mpv 出画时由 Win32 分层窗口叠在画面上，覆盖层（菜单、弹窗、视觉工具）接管时 mpv 与字幕层一起隐藏，GPUI 画布在视频帧上按画面变换后的裁剪矩形合成同一张位图，缩放、平移与画面一致。选 CSRI 时前端改用 `raw_preview` 请求不带字幕的 BGRA 帧，宿主按帧号缓存、在新帧到达时重新解码，避免缩放后把旧帧拉伸。
+
+验收：`cargo +1.95.0 check --locked --target x86_64-pc-windows-gnu` 通过（仅 theme_reveal.rs 既有的两处重复声明告警），`cargo +1.95.0 test --locked --bin aegisub-gpui-prototype` 34 项通过，宿主 `ninja aegisub` 链接通过，`tools/test-gpui-windows.ps1` 的 PowerShell 语法与内嵌 C# 均通过解析/编译，`git diff --check` 无输出。桌面回归脚本改为在白色视频上叠一张洋红 ASS 绘图，按菜单打开前、菜单展开、关闭后、弹窗展开、弹窗关闭、播放、再次暂停七个阶段采样，并要求暂停时 `AegisubMpvVideo` 仍在屏、分层窗口位于其正上方。macOS 没有 CSRI，未运行真实字幕层；Windows 桌面结果待 CI 的 `Verify GPUI desktop` 步骤。

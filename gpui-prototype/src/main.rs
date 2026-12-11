@@ -57,7 +57,6 @@ mod theme_reveal;
 mod tool_window;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
-use gpui_kit::{ObjectFit, StyledImage};
 use image::Frame as VideoImageFrame;
 use script_dialog::{ScriptDialogRequest, ScriptDialogState};
 use workspace_theme::Palette;
@@ -1051,6 +1050,24 @@ fn fitted_picture(
     }
 }
 
+fn transformed_picture(
+    area: gpui_kit::Bounds<gpui_kit::Pixels>,
+    aspect: f32,
+    zoom: f32,
+    pan: (f32, f32),
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    let fitted = fitted_picture(area, aspect);
+    let width = f32::from(fitted.size.width);
+    let height = f32::from(fitted.size.height);
+    gpui_kit::Bounds {
+        origin: gpui_kit::point(
+            fitted.origin.x + px(width * (1. - zoom) / 2. + f32::from(area.size.width) * pan.0),
+            fitted.origin.y + px(height * (1. - zoom) / 2. + f32::from(area.size.height) * pan.1),
+        ),
+        size: size(px(width * zoom), px(height * zoom)),
+    }
+}
+
 fn escape_line_breaks(text: String, soft: bool) -> String {
     if !text.contains('\n') {
         return text;
@@ -1446,10 +1463,10 @@ impl Bridge {
 
     /// Requests the newest video frame. `since` is the serial of the frame the
     /// caller already holds; the host then answers with an empty body.
-    async fn video_frame(&self, since: i64) -> Result<(VideoFrameHead, Vec<u8>)> {
+    async fn video_frame(&self, since: i64, raw: bool) -> Result<(VideoFrameHead, Vec<u8>)> {
         let (header, pixels) = self
             .raw_call(
-                json!({"op": "video_frame", "since": since}),
+                json!({"op": "video_frame", "since": since, "variant": if raw { "raw_preview" } else { "display" }}),
                 MAX_VIDEO_FRAME_BYTES,
             )
             .await?;
@@ -1691,24 +1708,22 @@ struct Workspace {
     native_video_failed: Option<String>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     mpv_surface: Option<MpvSurface>,
-    /// Whether mpv draws the picture: fitted, with no visual or overscan overlay.
+    /// Whether mpv draws over the workspace preview.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     native_visible: bool,
     /// A subtitle file request to the host is in flight.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     native_subs_inflight: bool,
-    /// The renderer's own subtitles drawn over mpv's picture while playing.
+    /// The renderer's own subtitles drawn over mpv's picture.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     subtitle_layer: Option<subtitle_overlay::SubtitleLayer>,
-    /// Whether the layer is placed over the picture right now.
+    /// One CSRI crop serves both the native window and the workspace.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    subtitle_layer_placed: bool,
-    /// A bitmap waiting for the next render, when the layer's scale is known.
+    subtitle_layer_image: Option<Arc<subtitle_overlay::Image>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    subtitle_layer_image: Option<subtitle_overlay::Image>,
-    /// The layer's request loop runs until playback stops.
+    subtitle_layer_texture: Option<Arc<gpui_kit::RenderImage>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    subtitle_layer_polling: bool,
+    subtitle_layer_poll: Option<gpui_kit::Task<()>>,
     properties_line_id: i64,
     _property_events: Vec<Subscription>,
     _command_search_events: Subscription,
@@ -2031,11 +2046,11 @@ impl Workspace {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             subtitle_layer: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            subtitle_layer_placed: false,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             subtitle_layer_image: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            subtitle_layer_polling: false,
+            subtitle_layer_texture: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            subtitle_layer_poll: None,
             properties_line_id: -1,
             _property_events: property_events,
             _command_search_events: command_search_events,
@@ -2173,6 +2188,17 @@ impl Workspace {
         if snapshot.video_epoch != self.video_epoch {
             // A new or unloaded video starts with its own picture, zoom and pan.
             self.reset_video_view(cx);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.clear_subtitle_layer(cx);
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if snapshot.subtitles_provider != self.snapshot.subtitles_provider {
+            self.clear_subtitle_layer(cx);
+            if let Some(image) = self.video_view.image.take() {
+                cx.drop_image(image, None);
+            }
+            self.video_view.serial = -1;
+            self.video_view.frame = -1;
         }
         self.video_epoch = snapshot.video_epoch;
         if active_changed {
@@ -4932,7 +4958,28 @@ impl Workspace {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn sync_native_video(&mut self, window: &Window, cx: &mut Context<Self>) {
         let was_visible = self.native_visible;
+        if self.preview_shown() && self.uses_subtitle_layer() {
+            if self.subtitle_layer_poll.is_none() {
+                self.subtitle_layer_poll = Some(self.poll_subtitle_layer(cx));
+            }
+        } else if self.subtitle_layer_poll.is_some()
+            || self.subtitle_layer_image.is_some()
+            || self.subtitle_layer.is_some()
+        {
+            self.clear_subtitle_layer(cx);
+        }
         self.update_native_video(window, cx);
+        if !self.native_visible {
+            if let Some(layer) = self.subtitle_layer.as_mut() {
+                layer.hide();
+            }
+            if self.subtitle_layer_texture.is_none() {
+                self.subtitle_layer_texture = self
+                    .subtitle_layer_image
+                    .as_ref()
+                    .map(|image| image.texture());
+            }
+        }
         // The host paints the picture again once mpv stops drawing it.
         if was_visible && !self.native_visible {
             self.refresh_video_frame(cx);
@@ -4950,43 +4997,45 @@ impl Workspace {
         gpui_kit::base::GlobalState::is_in_deferred_context(cx) || !self.notices.is_empty()
     }
 
-    /// Whether a CSRI renderer draws this picture's subtitles.
-    ///
-    /// mpv renders subtitles with its bundled libass and nothing else, so with
-    /// a CSRI renderer loaded (VSFilter, VSFilterMod, the DLLs in `csri\`) an
-    /// mpv picture shows a different rendition from the host's. The host's
-    /// bitmaps therefore ride above mpv's window in a layer of their own, while
-    /// playing *and* while paused.
-    ///
-    /// Pausing keeps mpv's picture: handing the frame back to the workspace
-    /// would repaint the same rect from a cached copy, and that swap is what
-    /// moved and flashed the picture. The Windows acceptance run checks that
-    /// invariant (`tools/test-gpui-windows.ps1`).
+    /// Whether this workspace owns a visible preview. A panel window shows its
+    /// own panel; the main window steps aside while the preview lives elsewhere.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn csri_renderer(&self) -> bool {
-        self.snapshot.subtitles_provider.starts_with("CSRI/")
+    fn preview_shown(&self) -> bool {
+        self.snapshot.video
+            && !self.video_popped
+            && self.show_video
+            && self
+                .detached
+                .is_none_or(|panel| matches!(panel, Panel::Video | Panel::Visual))
+            && matches!(
+                self.active_panel,
+                Panel::Subtitles | Panel::Video | Panel::Visual
+            )
+    }
+
+    fn uses_subtitle_layer(&self) -> bool {
+        cfg!(any(target_os = "macos", target_os = "windows"))
+            && self.snapshot.subtitles_provider.starts_with("CSRI/")
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn update_native_video(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.native_visible = false;
         if !self.snapshot.video || self.snapshot.video_path.is_empty() || self.video_popped {
             self.mpv_surface = None;
-            self.native_visible = false;
-            self.hide_subtitle_layer();
-            if let Some(mut layer) = self.subtitle_layer.take() {
-                layer.detach();
-            }
             return;
         }
         let bounds = *self.video_view.bounds.borrow();
-        if f32::from(bounds.size.width) <= 0. || f32::from(bounds.size.height) <= 0. {
+        if !self.preview_shown() || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            if let Some(surface) = self.mpv_surface.as_mut() {
+                surface.place(bounds, false);
+            }
             return;
         }
         let path = self.snapshot.video_path.clone();
         if self.native_video_failed.as_deref() == Some(path.as_str()) {
             self.mpv_surface = None;
-            self.native_visible = false;
-            self.hide_subtitle_layer();
+            self.subtitle_layer = None;
             return;
         }
         // mpv's window covers the picture, but rounding inside it can still
@@ -4997,12 +5046,12 @@ impl Workspace {
             .as_ref()
             .map_or(true, |surface| surface.path() != path);
         if needs_surface {
+            self.subtitle_layer = None;
             self.mpv_surface = None;
             match MpvSurface::new(window, &path, background) {
                 Ok(surface) => self.mpv_surface = Some(surface),
                 Err(error) => {
                     self.native_video_failed = Some(path.clone());
-                    self.native_visible = false;
                     let status = format!("原生视频不可用：{error}");
                     if self.status != status {
                         self.status = status;
@@ -5018,6 +5067,7 @@ impl Workspace {
             && self.visual.view_tool == ViewTool::Edit
             && !self.snapshot.playing)
             || self.snapshot.video_overscan
+            || self.snapshot.progress.is_some()
             || self.host_dialog.is_some()
             || self.color_dialog.is_some()
             || self.script_dialog.is_some()
@@ -5025,9 +5075,11 @@ impl Workspace {
             // Both mpv's window and the host's dialogs are windows of their
             // own; the host's layers never reach over either.
             || self.overlay_over_picture(cx);
-        let shown = self.show_video
-            && self.detached.is_none_or(|panel| matches!(panel, Panel::Video | Panel::Visual));
-        let wants = !overlay && shown;
+        let csri = self.uses_subtitle_layer();
+        if csri && !overlay && self.subtitle_layer.is_none() {
+            self.subtitle_layer = subtitle_overlay::SubtitleLayer::new(window).ok();
+        }
+        let wants = !overlay && (!csri || self.subtitle_layer.is_some());
         let frame_secs = self
             .snapshot
             .fps
@@ -5059,73 +5111,47 @@ impl Workspace {
             frame_secs,
         );
         surface.place(viewport, self.native_visible);
-        let picture_window = surface.native_window();
-        let native_revision = surface.subtitle_revision();
-        // The renderer's own subtitles ride above mpv's picture: the host sends
-        // a bitmap only when its rendering changes, and an empty line takes the
-        // layer's contents down without moving the layer itself.
-        let wants_layer = self.native_visible && self.csri_renderer() && fit;
-        if wants_layer {
-            if self.subtitle_layer.is_none() {
-                if let Ok(layer) = subtitle_overlay::SubtitleLayer::new(window) {
-                    self.subtitle_layer = Some(layer);
-                }
-            }
-            if let Some(layer) = self.subtitle_layer.as_mut() {
-                // Placement first: it sets the scale the bitmap is drawn at.
-                layer.place(picture, true);
-                // Windows re-stacks a popup whenever it is shown again, and
-                // mpv's window is shown after every overlay; without this the
-                // picture would cover a paused frame's subtitles.
-                if let Some(picture_window) = picture_window {
-                    layer.stay_above(picture_window);
-                }
-                if let Some(image) = self.subtitle_layer_image.take() {
-                    layer.set_image(Some(image));
-                }
-            }
-            self.subtitle_layer_placed = true;
-            if !self.subtitle_layer_polling {
-                self.subtitle_layer_polling = true;
-                self.poll_subtitle_layer(cx);
-            }
+        if self.native_visible
+            && let Some(layer) = self.subtitle_layer.as_mut()
+        {
+            let picture = transformed_picture(
+                bounds,
+                self.snapshot.aspect as f32,
+                zoom,
+                self.video_view.pan,
+            );
+            layer.place(
+                viewport,
+                picture,
+                surface.native_window(),
+                self.subtitle_layer_image.as_ref(),
+            );
         }
-        else if self.subtitle_layer_placed {
-            self.hide_subtitle_layer();
-        }
-        // A CSRI renderer's subtitles are the host's: mpv must not draw its
-        // own on top of them; the layer above carries them. Any track added
-        // before the renderer was chosen goes away here.
-        if self.native_visible {
-            if self.csri_renderer() {
-                if let Some(surface) = self.mpv_surface.as_mut() {
-                    surface.clear_subtitles();
-                }
-            }
-            else if !self.native_subs_inflight
-                && native_revision != Some(self.snapshot.revision)
-            {
-                self.request_native_subtitles(cx);
-            }
+        if csri {
+            surface.clear_subtitles();
+        } else if self.native_visible
+            && !self.native_subs_inflight
+            && surface.subtitle_revision() != Some(self.snapshot.revision)
+        {
+            self.request_native_subtitles(cx);
         }
     }
 
-    /// Takes the subtitle layer off the picture without tearing the window
-    /// down: it is reused on the next playback.
+    /// Discards a subtitle layer when its picture or renderer goes away.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn hide_subtitle_layer(&mut self) {
-        if let Some(layer) = self.subtitle_layer.as_mut() {
-            layer.set_image(None);
-        }
-        self.subtitle_layer_placed = false;
+    fn clear_subtitle_layer(&mut self, cx: &mut Context<Self>) {
+        self.subtitle_layer_poll = None;
+        self.subtitle_layer = None;
         self.subtitle_layer_image = None;
+        if let Some(texture) = self.subtitle_layer_texture.take() {
+            cx.drop_image(texture, None);
+        }
     }
 
-    /// Keeps the layer above mpv fed, playing or paused. The host answers an
-    /// empty body until its rendering changes, so a static sign costs one
-    /// upload per line while an animated one follows at video rate.
+    /// Feeds both compositors while the preview is visible. The host sends
+    /// pixels only when they change, including when the video is paused.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    fn poll_subtitle_layer(&mut self, cx: &mut Context<Self>) {
+    fn poll_subtitle_layer(&self, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
@@ -5140,39 +5166,27 @@ impl Workspace {
                             reply.next_change.clamp(16, 500)
                         };
                         let applied = weak.update(cx, |view, cx| {
-                            if !view.subtitle_layer_placed {
-                                return None;
-                            }
-                            if reply.empty {
-                                view.subtitle_layer_image = None;
-                                if let Some(layer) = view.subtitle_layer.as_mut() {
-                                    layer.set_image(None);
+                            if !reply.unchanged {
+                                if let Some(texture) = view.subtitle_layer_texture.take() {
+                                    cx.drop_image(texture, None);
                                 }
-                            }
-                            else if !reply.unchanged {
-                                view.subtitle_layer_image = Some(subtitle_overlay::Image {
-                                    video_width: reply.video_width,
-                                    video_height: reply.video_height,
-                                    x: reply.x,
-                                    y: reply.y,
-                                    width: reply.width,
-                                    height: reply.height,
-                                    rgba: pixels,
+                                view.subtitle_layer_image = (!reply.empty).then(|| {
+                                    Arc::new(subtitle_overlay::Image {
+                                        video_width: reply.video_width,
+                                        video_height: reply.video_height,
+                                        x: reply.x,
+                                        y: reply.y,
+                                        width: reply.width,
+                                        height: reply.height,
+                                        rgba: pixels,
+                                    })
                                 });
                                 cx.notify();
                             }
-                            // A paused picture does not advance, so the host
-                            // answers the same frame every time; animated lines
-                            // would otherwise ask sixty times a second for
-                            // nothing.
-                            Some(if view.snapshot.playing {
-                                delay
-                            } else {
-                                delay.max(100)
-                            })
+                            if view.snapshot.playing { delay } else { 100 }
                         });
                         match applied {
-                            Ok(Some(delay)) => delay,
+                            Ok(delay) => delay,
                             _ => break,
                         }
                     }
@@ -5182,9 +5196,8 @@ impl Workspace {
                     .timer(Duration::from_millis(delay.max(16) as u64))
                     .await;
             }
-            let _ = weak.update(cx, |view, _| view.subtitle_layer_polling = false);
+            let _ = weak.update(cx, |view, _| view.subtitle_layer_poll = None);
         })
-        .detach();
     }
 
     /// Asks the host for the current subtitles as a temporary ASS file and loads
@@ -5199,13 +5212,14 @@ impl Workspace {
             let _ = weak.update(cx, |view, cx| {
                 view.native_subs_inflight = false;
                 match result {
-                    Ok((path, revision)) => {
+                    Ok((path, revision)) if !view.uses_subtitle_layer() => {
                         if let Some(surface) = view.mpv_surface.as_mut() {
                             if let Err(error) = surface.load_subtitles(&path, revision) {
                                 view.status = format!("原生字幕不可用：{error}");
                             }
                         }
                     }
+                    Ok(_) => {}
                     Err(error) => view.status = format!("读取字幕失败：{error:#}"),
                 }
                 cx.notify();
@@ -5249,13 +5263,18 @@ impl Workspace {
         }
         self.video_view.inflight = true;
         let since = self.video_view.serial;
+        let raw = self.uses_subtitle_layer();
         let epoch = self.video_epoch;
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            let result = bridge.video_frame(since).await;
+            let result = bridge.video_frame(since, raw).await;
             let _ = weak.update(cx, |view, cx| {
                 view.video_view.inflight = false;
+                if raw != view.uses_subtitle_layer() {
+                    view.fetch_video_frame(cx);
+                    return;
+                }
                 match result {
                     Ok((head, pixels)) => view.apply_video_frame(head, pixels, epoch, cx),
                     Err(error) => {
@@ -5448,14 +5467,6 @@ impl Workspace {
             .on_mouse_up_out(
                 gpui_kit::MouseButton::Middle,
                 cx.listener(|view, _, _, _| view.video_view.pan_drag = None),
-            )
-            .child(
-                canvas(
-                    move |area, _, _| *bounds.borrow_mut() = area,
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
             );
         if !self.snapshot.video {
             // No picture yet: the placeholder takes the whole area instead of
@@ -5494,39 +5505,41 @@ impl Workspace {
                     ),
             );
         }
-        if let Some(image) = &self.video_view.image {
-            // Fitted, the picture covers the rect mpv's window is placed on
-            // rather than whatever `Contain` rounds to, so the two renderers
-            // swap without moving a pixel.
-            let fitted = fill && zoom == 1. && pan_x == 0. && pan_y == 0.;
-            let picture = fitted_picture(
-                gpui_kit::Bounds {
-                    origin: gpui_kit::point(px(0.), px(0.)),
-                    size: self.video_view.bounds.borrow().size,
+        let video = self.video_view.image.clone();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let subtitles = if self.native_visible {
+            None
+        } else {
+            self.subtitle_layer_image
+                .as_ref()
+                .zip(self.subtitle_layer_texture.as_ref())
+                .map(|(image, texture)| (image.clone(), texture.clone()))
+        };
+        area = area.child(
+            canvas(
+                move |area, _, _| *bounds.borrow_mut() = area,
+                move |bounds, (), window, _| {
+                    let picture = transformed_picture(bounds, aspect, zoom, (pan_x, pan_y));
+                    if let Some(video) = video {
+                        let _ =
+                            window.paint_image(bounds, picture, Default::default(), video, 0, false);
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if let Some((image, texture)) = subtitles {
+                            let _ = window.paint_image(
+                                bounds,
+                                image.bounds_in(picture),
+                                Default::default(),
+                                texture,
+                                0,
+                                false,
+                            );
+                        }
+                    }
                 },
-                aspect,
-            );
-            let element = gpui_kit::img(image.clone()).absolute();
-            area = area.child(if fitted {
-                element
-                    .left(picture.origin.x)
-                    .top(picture.origin.y)
-                    .w(picture.size.width)
-                    .h(picture.size.height)
-                    .object_fit(ObjectFit::Fill)
-            } else {
-                element
-                    .left(gpui_kit::relative((1. - zoom) / 2. + pan_x))
-                    .top(gpui_kit::relative((1. - zoom) / 2. + pan_y))
-                    .w(gpui_kit::relative(zoom))
-                    .h(gpui_kit::relative(zoom))
-                    .object_fit(if fill {
-                        ObjectFit::Contain
-                    } else {
-                        ObjectFit::Fill
-                    })
-            });
-        }
+            )
+            .absolute()
+            .size_full(),
+        );
         if self.snapshot.video && self.snapshot.video_overscan {
             // Broadcast safe areas, as the wx display drew them: the outer box
             // is action-safe (90%), the inner one title-safe (80%).
@@ -11644,7 +11657,7 @@ mod drop_tests {
 
 #[cfg(test)]
 mod picture_tests {
-    use super::fitted_picture;
+    use super::{fitted_picture, transformed_picture};
     use gpui_kit::{Bounds, Pixels, point, px, size};
 
     fn area(width: f32, height: f32) -> Bounds<Pixels> {
@@ -11699,5 +11712,11 @@ mod picture_tests {
         let (x, y, w, h) = measure(fitted_picture(area(0., 0.), 16. / 9.));
         assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
         assert!(w >= 1. && h > 0.);
+    }
+
+    #[test]
+    fn zoom_and_pan_transform_the_letterboxed_picture() {
+        let picture = transformed_picture(area(1000., 600.), 4. / 3., 2., (0.1, -0.125));
+        assert_eq!(measure(picture), (-200., -375., 1600., 1200.));
     }
 }

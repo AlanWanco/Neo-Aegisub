@@ -12,23 +12,21 @@
 //! * Windows: an owned popup `HWND` with `WS_EX_LAYERED`, painted with
 //!   `UpdateLayeredWindow` from a top-down DIB section.
 //!
-//! The bitmap arrives premultiplied and already cropped to the drawn pixels
-//! (`gpui_subtitles.cpp`), in video pixels; the layer scales it into the
-//! picture rect it was placed over, so the subtitles land where the host
-//! composited them.
+//! Both native placement and GPUI composition use the same cropped CSRI image.
+//! The host sends premultiplied RGBA in source video pixels. Each compositor
+//! maps that crop into the transformed picture and clips it to the preview.
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
 use anyhow::Result;
 use gpui_kit::{Bounds, Pixels, Window};
+use std::sync::Arc;
 
 /// Subtitles cut out of one video frame, in video pixels.
 #[derive(Debug, Clone, Default)]
 pub struct Image {
-    /// Size of the frame the bitmap was cut from; the scale for the picture.
+    /// Size of the source video frame, before applying the display aspect ratio.
     pub video_width: u32,
-    /// Only the width sets the scale: the picture keeps the video's aspect.
-    #[allow(dead_code)]
     pub video_height: u32,
     /// Where the bitmap sits in that frame.
     pub x: i32,
@@ -40,10 +38,54 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn is_empty(&self) -> bool {
-        self.width == 0
-            || self.height == 0
-            || self.rgba.len() < self.width as usize * self.height as usize * 4
+    pub fn bounds_in(&self, picture: Bounds<Pixels>) -> Bounds<Pixels> {
+        let x = f32::from(picture.size.width) / self.video_width as f32;
+        let y = f32::from(picture.size.height) / self.video_height as f32;
+        Bounds {
+            origin: picture.origin
+                + gpui_kit::point(
+                    gpui_kit::px(self.x as f32 * x),
+                    gpui_kit::px(self.y as f32 * y),
+                ),
+            size: gpui_kit::size(
+                gpui_kit::px(self.width as f32 * x),
+                gpui_kit::px(self.height as f32 * y),
+            ),
+        }
+    }
+
+    pub fn texture(&self) -> Arc<gpui_kit::RenderImage> {
+        // GPUI's sprite texture uses straight BGRA, unlike the native layers.
+        let bgra = self
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|rgba| {
+                let alpha = u16::from(rgba[3]);
+                let straight = |channel: u8| {
+                    if alpha == 0 {
+                        0
+                    } else {
+                        ((u16::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+                    }
+                };
+                [
+                    straight(rgba[2]),
+                    straight(rgba[1]),
+                    straight(rgba[0]),
+                    rgba[3],
+                ]
+            })
+            .collect();
+        let image = image::RgbaImage::from_raw(self.width, self.height, bgra).unwrap();
+        Arc::new(gpui_kit::RenderImage::new([image::Frame::new(image)]))
+    }
+
+    fn shared(left: Option<&Arc<Self>>, right: Option<&Arc<Self>>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -58,30 +100,40 @@ impl SubtitleLayer {
         })
     }
 
-    /// Keeps the layer over `bounds` (the picture) and shows or hides it.
-    pub fn place(&mut self, bounds: Bounds<Pixels>, visible: bool) {
-        self.layer.place(bounds, visible);
+    /// Paints the current crop above mpv, within the preview viewport.
+    pub fn place(
+        &mut self,
+        viewport: Bounds<Pixels>,
+        picture: Bounds<Pixels>,
+        native: Option<usize>,
+        image: Option<&Arc<Image>>,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = native;
+            self.layer.place(viewport, picture, image);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(native) = native {
+            self.layer.place(viewport, picture, native, image);
+        }
     }
 
-    /// Draws `image`, or nothing when it is `None` or empty.
-    pub fn set_image(&mut self, image: Option<Image>) {
-        self.layer.set_image(image);
+    /// Hides the layer while a workspace overlay covers the picture.
+    pub fn hide(&mut self) {
+        self.layer.hide();
     }
+}
 
-    /// Keeps the layer above the window that shows the picture.
-    pub fn stay_above(&mut self, picture: usize) {
-        self.layer.stay_above(picture);
-    }
-
-    /// Releases the native window. Main thread.
-    pub fn detach(&mut self) {
+impl Drop for SubtitleLayer {
+    fn drop(&mut self) {
         self.layer.detach();
     }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::Image;
+    use super::{Arc, Image};
     use anyhow::{Result, anyhow};
     use gpui_kit::{Bounds, Pixels, Window};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -157,7 +209,8 @@ mod platform {
     type SelBool = unsafe extern "C" fn(*mut c_void, *const c_void, i8);
     type SelBoolGet = unsafe extern "C" fn(*mut c_void, *const c_void) -> i8;
     type SelObjArg = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void);
-    type SelCStrArg = unsafe extern "C" fn(*mut c_void, *const c_void, *const c_char) -> *mut c_void;
+    type SelCStrArg =
+        unsafe extern "C" fn(*mut c_void, *const c_void, *const c_char) -> *mut c_void;
     type SelChildWindow = unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, isize);
     type SelRectVoid = unsafe extern "C" fn(*mut c_void, *const c_void, CGRect);
     type SelRectBool = unsafe extern "C" fn(*mut c_void, *const c_void, CGRect, i8);
@@ -233,11 +286,9 @@ mod platform {
     /// take ownership, so the pixels stay here until the image is released.
     struct Content {
         image: *mut c_void,
-        /// Backs the CGImage: the data provider borrows it without owning it.
-        #[allow(dead_code)]
-        pixels: Vec<u8>,
-        /// Where the bitmap sits inside the placed rect, in points.
-        frame: CGRect,
+        /// Keeps the data provider's borrowed pixels alive.
+        source: Arc<Image>,
+        frame: Option<CGRect>,
     }
 
     pub struct Layer {
@@ -247,8 +298,6 @@ mod platform {
         /// The one sublayer that carries the bitmap.
         layer: *mut c_void,
         content: Option<Content>,
-        /// Placed rect size in points, for the pixel-to-point scale.
-        size: CGSize,
         visible: bool,
         frame: Option<CGRect>,
     }
@@ -289,6 +338,7 @@ mod platform {
                 let view = msg_send::<SelObj>()(native, selector(c"contentView"));
                 msg_send::<SelBool>()(view, selector(c"setWantsLayer:"), 1);
                 let root = msg_send::<SelObj>()(view, selector(c"layer"));
+                msg_send::<SelBool>()(root, selector(c"setMasksToBounds:"), 1);
                 let layer = msg_send::<SelObj>()(cls(c"CALayer"), selector(c"layer"));
                 let gravity = msg_send::<SelCStrArg>()(
                     cls(c"NSString"),
@@ -313,21 +363,32 @@ mod platform {
                     window: native,
                     layer,
                     content: None,
-                    size: CGSize::default(),
                     visible: false,
                     frame: None,
                 })
             }
         }
 
-        pub fn place(&mut self, bounds: Bounds<Pixels>, visible: bool) {
+        pub fn place(
+            &mut self,
+            viewport: Bounds<Pixels>,
+            picture: Bounds<Pixels>,
+            image: Option<&Arc<Image>>,
+        ) {
+            if !Image::shared(self.content.as_ref().map(|content| &content.source), image) {
+                self.set_image(image);
+            }
+            if self.content.is_none() {
+                self.hide();
+                return;
+            }
             unsafe {
                 let parent_bounds = view_bounds(self.parent);
                 let flipped = msg_send::<SelBoolGet>()(self.parent, selector(c"isFlipped")) != 0;
-                let x = f64::from(f32::from(bounds.origin.x));
-                let y = f64::from(f32::from(bounds.origin.y));
-                let width = f64::from(f32::from(bounds.size.width));
-                let height = f64::from(f32::from(bounds.size.height));
+                let x = f64::from(f32::from(viewport.origin.x));
+                let y = f64::from(f32::from(viewport.origin.y));
+                let width = f64::from(f32::from(viewport.size.width));
+                let height = f64::from(f32::from(viewport.size.height));
                 let y = if flipped {
                     y
                 } else {
@@ -348,33 +409,26 @@ mod platform {
                     );
                     self.frame = Some(screen);
                 }
-                if self.size != screen.size {
-                    self.size = screen.size;
-                    self.layout();
-                }
-                if self.visible != visible {
-                    let sel = if visible { c"orderFront:" } else { c"orderOut:" };
-                    msg_send::<SelObjArg>()(self.window, selector(sel), ptr::null_mut());
-                    self.visible = visible;
-                } else if visible {
-                    // mpv raises its own window whenever it is shown again; the
-                    // subtitles have to stay the front-most child.
-                    msg_send::<SelObjArg>()(self.window, selector(c"orderFront:"), ptr::null_mut());
-                }
+                self.layout(viewport, picture);
+                // mpv raises its own window when it returns after an overlay.
+                msg_send::<SelObjArg>()(self.window, selector(c"orderFront:"), ptr::null_mut());
+                self.visible = true;
             }
         }
 
-        /// The layer is a child of the GPUI window, so it already sits above
-        /// the picture; there is no separate window to order against.
-        pub fn stay_above(&mut self, _picture: usize) {}
+        pub fn hide(&mut self) {
+            if self.visible {
+                unsafe {
+                    msg_send::<SelObjArg>()(self.window, selector(c"orderOut:"), ptr::null_mut());
+                }
+                self.visible = false;
+            }
+        }
 
-        pub fn set_image(&mut self, image: Option<Image>) {
-            let Some(image) = image.filter(|image| !image.is_empty()) else {
-                self.drop_image();
-                return;
-            };
-            let frame = self.frame_of(&image);
-            let pixels = image.rgba;
+        fn set_image(&mut self, image: Option<&Arc<Image>>) {
+            self.drop_image();
+            let Some(image) = image else { return };
+            let pixels = &image.rgba;
             unsafe {
                 let provider = CGDataProviderCreateWithData(
                     ptr::null_mut(),
@@ -404,47 +458,43 @@ mod platform {
                 if cg.is_null() {
                     return;
                 }
-                self.drop_image();
                 // No implicit animation: a new bitmap has to appear at once,
                 // and Core Animation would otherwise cross-fade it. The layer
                 // keeps its own reference to the image; this one stays with
                 // `Content` so `drop_image` releases it exactly once.
                 msg_send::<SelVoid>()(cls(c"CATransaction"), selector(c"begin"));
                 msg_send::<SelBool>()(cls(c"CATransaction"), selector(c"setDisableActions:"), 1);
-                msg_send::<SelRectVoid>()(self.layer, selector(c"setFrame:"), frame);
                 msg_send::<SelObjArg>()(self.layer, selector(c"setContents:"), cg);
                 msg_send::<SelVoid>()(cls(c"CATransaction"), selector(c"commit"));
                 self.content = Some(Content {
                     image: cg,
-                    pixels,
-                    frame,
+                    source: image.clone(),
+                    frame: None,
                 });
             }
         }
 
-        /// Where the bitmap goes inside the placed rect, in the content view's
-        /// (bottom-left) coordinates.
-        fn frame_of(&self, image: &Image) -> CGRect {
-            let scale = if self.size.width > 0. && image.video_width > 0 {
-                self.size.width / f64::from(image.video_width)
-            } else {
-                1.
+        fn layout(&mut self, viewport: Bounds<Pixels>, picture: Bounds<Pixels>) {
+            let Some(content) = &mut self.content else {
+                return;
             };
-            CGRect {
+            let crop = content.source.bounds_in(picture);
+            let frame = CGRect {
                 origin: CGPoint {
-                    x: f64::from(image.x) * scale,
-                    y: self.size.height - f64::from(image.y + image.height as i32) * scale,
+                    x: f64::from(f32::from(crop.origin.x - viewport.origin.x)),
+                    y: f64::from(f32::from(
+                        viewport.origin.y + viewport.size.height - crop.origin.y - crop.size.height,
+                    )),
                 },
                 size: CGSize {
-                    width: f64::from(image.width) * scale,
-                    height: f64::from(image.height) * scale,
+                    width: f64::from(f32::from(crop.size.width)),
+                    height: f64::from(f32::from(crop.size.height)),
                 },
+            };
+            if content.frame == Some(frame) {
+                return;
             }
-        }
-
-        fn layout(&mut self) {
-            let Some(content) = &self.content else { return };
-            let frame = content.frame;
+            content.frame = Some(frame);
             unsafe {
                 msg_send::<SelVoid>()(cls(c"CATransaction"), selector(c"begin"));
                 msg_send::<SelBool>()(cls(c"CATransaction"), selector(c"setDisableActions:"), 1);
@@ -483,9 +533,10 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::Image;
+    use super::{Arc, Bounds, Image, Pixels};
     use anyhow::{Result, anyhow};
-    use gpui_kit::{Bounds, Pixels, Window};
+    use gpui_kit::Window;
+    use image::{ImageBuffer, Rgba, imageops};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use std::ptr;
@@ -500,15 +551,14 @@ mod platform {
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const GW_HWNDPREV: u32 = 0x0003;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SW_HIDE: i32 = 0;
-    const SW_SHOWNOACTIVATE: i32 = 4;
     const WM_NCHITTEST: u32 = 0x0084;
     const HTTRANSPARENT: isize = -1;
-    const DEFAULT_DPI: u32 = 96;
     const ULW_ALPHA: u32 = 0x0000_0002;
     const AC_SRC_OVER: u8 = 0x00;
     const AC_SRC_ALPHA: u8 = 0x01;
@@ -537,9 +587,19 @@ mod platform {
     }
 
     #[repr(C)]
+    #[derive(Default, PartialEq, Eq)]
     struct Size {
         width: i32,
         height: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
     }
 
     #[repr(C)]
@@ -601,10 +661,7 @@ mod platform {
             flags: u32,
         ) -> i32;
         fn GetWindow(hwnd: Hwnd, command: u32) -> Hwnd;
-        fn GetDpiForWindow(hwnd: Hwnd) -> u32;
-        fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
-        fn GetDC(hwnd: Hwnd) -> *mut c_void;
-        fn ReleaseDC(hwnd: Hwnd, dc: *mut c_void) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn UpdateLayeredWindow(
             hwnd: Hwnd,
             dst: *mut c_void,
@@ -688,21 +745,17 @@ mod platform {
     }
 
     pub struct Layer {
-        parent: Hwnd,
         window: Hwnd,
         mem_dc: *mut c_void,
         dib: *mut c_void,
         old_bitmap: *mut c_void,
-        /// Placed rect origin in physical pixels.
-        origin: Point,
-        /// Placed rect size in physical pixels; the video scale.
-        size: Size,
-        /// Whether the caller wants the layer shown.
-        visible: bool,
-        /// Whether a bitmap is currently uploaded.
+        dib_size: Size,
+        bits: *mut u8,
+        picture: Hwnd,
+        placement: Option<(Rect, Rect)>,
+        image: Option<Arc<Image>>,
         painted: bool,
-        /// The window the layer has to stay above, once the caller named one.
-        picture: Option<Hwnd>,
+        shown: bool,
     }
 
     impl Layer {
@@ -742,163 +795,184 @@ mod platform {
                 return Err(anyhow!("CreateCompatibleDC failed"));
             }
             Ok(Self {
-                parent,
                 window: native,
                 mem_dc,
                 dib: ptr::null_mut(),
                 old_bitmap: ptr::null_mut(),
-                origin: Point::default(),
-                size: Size {
-                    width: 1,
-                    height: 1,
-                },
-                visible: false,
+                dib_size: Size::default(),
+                bits: ptr::null_mut(),
+                picture: ptr::null_mut(),
+                placement: None,
+                image: None,
                 painted: false,
-                picture: None,
+                shown: false,
             })
         }
 
-        pub fn place(&mut self, bounds: Bounds<Pixels>, visible: bool) {
-            let dpi = unsafe { GetDpiForWindow(self.parent) }.max(DEFAULT_DPI);
-            let scale = f64::from(dpi) / f64::from(DEFAULT_DPI);
-            // GPUI works in logical pixels; the window manager and
-            // `ClientToScreen` take physical ones.
-            let mut point = Point {
-                x: (f64::from(f32::from(bounds.origin.x)) * scale).round() as i32,
-                y: (f64::from(f32::from(bounds.origin.y)) * scale).round() as i32,
-            };
-            let width = f32::from(bounds.size.width).max(1.);
-            let height = f32::from(bounds.size.height).max(1.);
-            unsafe {
-                ClientToScreen(self.parent, &mut point);
-                self.origin = point;
-                self.size = Size {
-                    width: (f64::from(width) * scale).round() as i32,
-                    height: (f64::from(height) * scale).round() as i32,
-                };
-                SetWindowPos(
-                    self.window,
-                    ptr::null_mut(),
-                    self.origin.x,
-                    self.origin.y,
-                    self.size.width,
-                    self.size.height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+        pub fn place(
+            &mut self,
+            viewport: Bounds<Pixels>,
+            picture: Bounds<Pixels>,
+            native: usize,
+            image: Option<&Arc<Image>>,
+        ) {
+            self.picture = native as Hwnd;
+            let mut clip = Rect::default();
+            if unsafe { GetWindowRect(self.picture, &mut clip) } == 0
+                || clip.left >= clip.right
+                || clip.top >= clip.bottom
+            {
+                self.hide();
+                return;
             }
-            self.visible = visible;
-            self.apply();
+            // Win32 reports physical pixels after mpv's popup has been rounded.
+            let sx = (clip.right - clip.left) as f32 / f32::from(viewport.size.width);
+            let sy = (clip.bottom - clip.top) as f32 / f32::from(viewport.size.height);
+            let desired = image.map(|image| {
+                let crop = image.bounds_in(picture);
+                let x = f32::from(crop.origin.x - viewport.origin.x) * sx;
+                let y = f32::from(crop.origin.y - viewport.origin.y) * sy;
+                Rect {
+                    left: clip.left + x.round() as i32,
+                    top: clip.top + y.round() as i32,
+                    right: clip.left + (x + f32::from(crop.size.width) * sx).round() as i32,
+                    bottom: clip.top + (y + f32::from(crop.size.height) * sy).round() as i32,
+                }
+            });
+            let placement = desired.map(|desired| (clip, desired));
+            if self.placement != placement || !Image::shared(self.image.as_ref(), image) {
+                self.placement = placement;
+                self.image = image.cloned();
+                self.paint();
+            }
+            self.show_if_painted();
         }
 
-        /// Names the window that shows the picture; the layer is ordered
-        /// directly above it whenever it is shown.
-        pub fn stay_above(&mut self, picture: usize) {
-            self.picture = Some(picture as Hwnd);
-            self.apply();
-        }
-
-        pub fn set_image(&mut self, image: Option<Image>) {
-            let Some(image) = image.filter(|image| !image.is_empty()) else {
-                self.painted = false;
-                self.apply();
+        fn paint(&mut self) {
+            self.painted = false;
+            let Some((clip, desired)) = self.placement else {
                 return;
             };
-            // Premultiplied RGBA from the host; `UpdateLayeredWindow` wants
-            // premultiplied BGRA.
-            let mut pixels = image.rgba;
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
+            let dst = Point {
+                x: clip.left.max(desired.left),
+                y: clip.top.max(desired.top),
+            };
+            let size = Size {
+                width: clip.right.min(desired.right) - dst.x,
+                height: clip.bottom.min(desired.bottom) - dst.y,
+            };
+            if size.width <= 0 || size.height <= 0 {
+                return;
             }
-            let mut bits: *mut c_void = ptr::null_mut();
+            if self.dib_size != size && !self.resize_dib(size.width, size.height) {
+                return;
+            }
+            let image = self.image.as_ref().unwrap();
+            let width = desired.right - desired.left;
+            let height = desired.bottom - desired.top;
+            let clipped = size.width != width || size.height != height;
+            let source = ImageBuffer::<Rgba<u8>, _>::from_raw(
+                image.width,
+                image.height,
+                image.rgba.as_slice(),
+            )
+            .unwrap();
+            if clipped {
+                // Sample only the visible crop, even when zoom makes the full
+                // bitmap much larger than the screen.
+                let x0 = dst.x - desired.left;
+                let y0 = dst.y - desired.top;
+                let sx = 1. / width as f32;
+                let sy = 1. / height as f32;
+                self.painted = self.upload(dst, size, |x, y| {
+                    imageops::sample_bilinear(
+                        &source,
+                        (x0 as f32 + x as f32 + 0.5) * sx,
+                        (y0 as f32 + y as f32 + 0.5) * sy,
+                    )
+                    .unwrap()
+                    .0
+                });
+            } else if image.width == width as u32 && image.height == height as u32 {
+                self.painted = self.upload(dst, size, |x, y| source.get_pixel(x, y).0);
+            } else {
+                let scaled = imageops::resize(
+                    &source,
+                    width as u32,
+                    height as u32,
+                    imageops::FilterType::Triangle,
+                );
+                self.painted = self.upload(dst, size, |x, y| scaled.get_pixel(x, y).0);
+            }
+        }
+
+        fn upload(&self, dst: Point, size: Size, sample: impl Fn(u32, u32) -> [u8; 4]) -> bool {
+            let row = size.width as usize * 4;
+            let bytes = row * size.height as usize;
             unsafe {
-                self.replace_dib(image.width as i32, image.height as i32, &mut bits);
-                if bits.is_null() {
-                    return;
+                let dib = std::slice::from_raw_parts_mut(self.bits, bytes);
+                for (y, scanline) in dib.chunks_exact_mut(row).enumerate() {
+                    for (x, bgra) in scanline.chunks_exact_mut(4).enumerate() {
+                        let [r, g, b, a] = sample(x as u32, y as u32);
+                        bgra.copy_from_slice(&[b, g, r, a]);
+                    }
                 }
-                ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
-                // The picture rect is the placed window; place the crop in it
-                // with the same scale mpv uses for the video.
-                let scale = f64::from(self.size.width) / f64::from(image.video_width.max(1));
-                let dst = Point {
-                    x: self.origin.x + (f64::from(image.x) * scale).round() as i32,
-                    y: self.origin.y + (f64::from(image.y) * scale).round() as i32,
-                };
-                let size = Size {
-                    width: ((f64::from(image.width) * scale).round() as i32).max(1),
-                    height: ((f64::from(image.height) * scale).round() as i32).max(1),
-                };
-                let src = Point::default();
                 let blend = BlendFunction {
                     blend_op: AC_SRC_OVER,
                     blend_flags: 0,
-                    source_constant_alpha: 0,
+                    source_constant_alpha: 255,
                     alpha_format: AC_SRC_ALPHA,
                 };
-                let screen = GetDC(ptr::null_mut());
-                let updated = UpdateLayeredWindow(
+                UpdateLayeredWindow(
                     self.window,
-                    screen,
+                    ptr::null_mut(),
                     &dst,
                     &size,
                     self.mem_dc,
-                    &src,
+                    &Point::default(),
                     0,
                     &blend,
                     ULW_ALPHA,
-                );
-                ReleaseDC(ptr::null_mut(), screen);
-                self.painted = updated != 0;
-            }
-            self.apply();
-        }
-
-        /// Shows the layer only while the caller wants it and it has something
-        /// to show: a layered window keeps its last pixels while hidden.
-        fn apply(&mut self) {
-            let show = self.visible && self.painted;
-            unsafe {
-                ShowWindow(self.window, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            }
-            if show {
-                self.stay_above_picture();
+                ) != 0
             }
         }
 
-        /// Puts the layer directly above the picture's window.
-        ///
-        /// Showing a popup window again moves it to the top of the z-order,
-        /// and mpv's window is shown on every resume from an overlay (a
-        /// dropdown, a notice, the visual tools). Windows would then composite
-        /// the picture over the subtitles, leaving a paused frame without them
-        /// until something else re-stacked the layer. Ordering it explicitly
-        /// here does not depend on creation or show order.
-        fn stay_above_picture(&self) {
-            let Some(picture) = self.picture else { return };
+        pub fn hide(&mut self) {
+            if self.shown {
+                unsafe { ShowWindow(self.window, SW_HIDE) };
+                self.shown = false;
+            }
+        }
+
+        fn show_if_painted(&mut self) {
+            if !self.painted {
+                self.hide();
+                return;
+            }
+            // Insert the subtitle popup immediately above the mpv popup.
             unsafe {
-                let above = GetWindow(picture, GW_HWNDPREV);
-                if above == self.window {
+                let above = GetWindow(self.picture, GW_HWNDPREV);
+                if above == self.window && self.shown {
                     return;
                 }
-                SetWindowPos(
+                let flags = if above == self.window {
+                    SWP_NOZORDER
+                } else {
+                    0
+                };
+                self.shown = SetWindowPos(
                     self.window,
                     above,
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                    flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                ) != 0;
             }
         }
 
-        unsafe fn replace_dib(&mut self, width: i32, height: i32, bits: &mut *mut c_void) {
-            if !self.dib.is_null() {
-                unsafe {
-                    SelectObject(self.mem_dc, self.old_bitmap);
-                    DeleteObject(self.dib);
-                }
-                self.dib = ptr::null_mut();
-            }
+        fn resize_dib(&mut self, width: i32, height: i32) -> bool {
             let info = BitmapInfo {
                 // Negative height: top-down rows, the order the host sends.
                 header: BitmapInfoHeader {
@@ -916,13 +990,32 @@ mod platform {
                 },
                 colours: [0],
             };
-            let dib =
-                unsafe { CreateDIBSection(self.mem_dc, &info, DIB_RGB_COLORS, bits, ptr::null_mut(), 0) };
+            let mut bits = ptr::null_mut();
+            let dib = unsafe {
+                CreateDIBSection(
+                    self.mem_dc,
+                    &info,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
             if dib.is_null() {
-                return;
+                return false;
+            }
+            unsafe {
+                let previous = SelectObject(self.mem_dc, dib);
+                if self.dib.is_null() {
+                    self.old_bitmap = previous;
+                } else {
+                    DeleteObject(self.dib);
+                }
             }
             self.dib = dib;
-            self.old_bitmap = unsafe { SelectObject(self.mem_dc, dib) };
+            self.dib_size = Size { width, height };
+            self.bits = bits.cast();
+            true
         }
 
         pub fn detach(&mut self) {

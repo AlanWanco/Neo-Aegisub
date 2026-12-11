@@ -24,8 +24,28 @@ public static class GpuiDesktop {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("gdi32.dll", SetLastError = true)] private static extern bool BitBlt(IntPtr dst, int x, int y, int width, int height, IntPtr src, int sx, int sy, uint rop);
+    public static void CaptureLayeredWindows(IntPtr dst, int x, int y, int width, int height) {
+        IntPtr screen = GetDC(IntPtr.Zero);
+        try {
+            const uint SourceCopy = 0x00CC0020;
+            const uint CaptureBlt = 0x40000000;
+            if (!BitBlt(dst, 0, 0, width, height, screen, x, y, SourceCopy | CaptureBlt))
+                throw new System.ComponentModel.Win32Exception();
+        } finally { ReleaseDC(IntPtr.Zero, screen); }
+    }
     public struct Point { public int X, Y; }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int count);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    public static bool HasSubtitleLayerAbove(IntPtr video) {
+        var layer = GetWindow(video, 3); // GW_HWNDPREV
+        var name = new System.Text.StringBuilder(256);
+        return layer != IntPtr.Zero && IsWindowVisible(layer) &&
+            GetClassName(layer, name, name.Capacity) != 0 &&
+            name.ToString() == "AegisubSubtitleLayer";
+    }
     public static IntPtr FindVideoWindow(IntPtr parent, int processId) {
         IntPtr result = IntPtr.Zero;
         EnumChildWindows(parent, (hwnd, _) => {
@@ -81,6 +101,8 @@ Copy-Item -LiteralPath $PackageDirectory -Destination $runtime -Recurse
 $configPath = Join-Path $env:APPDATA 'Aegisub/config.json'
 New-Item -ItemType Directory -Force (Split-Path -Parent $configPath) | Out-Null
 $config = @{
+    App = @{ Auto = @{ 'Load Linked Files' = 0 } }
+    Subtitle = @{ Provider = 'CSRI/pf-xy-vsfilter_textsub' }
     Video = @{
         'PlayRes Mismatch' = 0
         'LayoutRes Mismatch' = 0
@@ -385,7 +407,7 @@ with path.open('wb') as out:
     # Two frames a fraction of a second apart must differ. mpv keeps decoding
     # while DWM stops compositing its presents, so the clock check above cannot
     # see a frozen picture; only the pixels can.
-    function Save-VideoFrame {
+    function Save-VideoFrame([switch]$IncludeLayeredWindows) {
         # Opening another file rebuilds the mpv surface, so the handle is
         # resolved again per capture: a stale one reads as a zero-size window.
         $script:videoWindow = [GpuiDesktop]::FindVideoWindow($script:windowHandle, $frontend.Id)
@@ -398,10 +420,21 @@ with path.open('wb') as out:
         if ($width -le 0 -or $height -le 0) {
             throw "Native video window has no area: ${width}x${height} handle=$($script:videoWindow)"
         }
-        $image = [Drawing.Bitmap]::new($width, $height)
+        $image = if ($IncludeLayeredWindows) {
+            [Drawing.Bitmap]::new($width, $height, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+        } else {
+            [Drawing.Bitmap]::new($width, $height)
+        }
         $graphics = [Drawing.Graphics]::FromImage($image)
-        try { $graphics.CopyFromScreen($frameBounds.Left, $frameBounds.Top, 0, 0, $image.Size) }
-        finally { $graphics.Dispose() }
+        try {
+            if ($IncludeLayeredWindows) {
+                $dc = $graphics.GetHdc()
+                try { [GpuiDesktop]::CaptureLayeredWindows($dc, $frameBounds.Left, $frameBounds.Top, $width, $height) }
+                finally { $graphics.ReleaseHdc($dc) }
+            } else {
+                $graphics.CopyFromScreen($frameBounds.Left, $frameBounds.Top, 0, 0, $image.Size)
+            }
+        } finally { $graphics.Dispose() }
         return $image
     }
     $firstFrame = Save-VideoFrame
@@ -581,6 +614,86 @@ with path.open('wb') as out:
         throw "Resume after a paused seek showed $(Format-Colour $firstSeekVisible[0]) instead of the seeked frame: red share $($firstSeekVisible[4])"
     }
     $null = Invoke-Bridge @{ op = 'command'; name = 'video/stop' }
+
+    # Use a solid CSRI drawing that can be identified without relying on fonts.
+    # Its left edge remains visible beside the centered About dialog.
+    $subtitleFixture = Join-Path $runtime 'csri-preview.ass'
+    @'
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+YCbCr Matrix: TV.601
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,20,&H00FF00FF,&H00FF00FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\an7\pos(20,18)\p1}m 0 0 l 220 0 220 90 0 90
+'@ | Set-Content $subtitleFixture -Encoding utf8NoBOM
+    $null = Invoke-Bridge @{ op = 'open'; kind = 'subtitle'; path = $subtitleFixture }
+    $null = Invoke-Bridge @{ op = 'seek'; frame = 0 }
+    $state = Invoke-Bridge @{ op = 'snapshot' }
+    if ($state.subtitles_provider -ne 'CSRI/pf-xy-vsfilter_textsub') {
+        throw "Expected the packaged CSRI renderer, got $($state.subtitles_provider)"
+    }
+
+    function Test-CsriMagenta($Pixel) {
+        return $Pixel.R - $Pixel.G -gt 70 -and $Pixel.B - $Pixel.G -gt 70
+    }
+
+    function Wait-CsriDrawing([string]$Stage, [switch]$Covered, [switch]$Playing) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $visible = [GpuiDesktop]::IsWindowVisible($videoWindow)
+            if (($Covered -and -not $visible) -or
+                (-not $Covered -and $visible -and [GpuiDesktop]::HasSubtitleLayerAbove($videoWindow))) {
+                $image = Save-VideoFrame -IncludeLayeredWindows
+                try {
+                    $near = $image.GetPixel([int]($image.Width * 0.12), [int]($image.Height * 0.17))
+                    $far = $image.GetPixel([int]($image.Width * 0.70), [int]($image.Height * 0.54))
+                    $outside = $image.GetPixel([int]($image.Width * 0.12), [int]($image.Height * 0.72))
+                    if ((Test-CsriMagenta $near) -and -not (Test-CsriMagenta $outside) -and
+                        ($Covered -or (Test-CsriMagenta $far))) {
+                        $state = Invoke-Bridge @{ op = 'playback' }
+                        if ([bool]$state.playing -eq [bool]$Playing) {
+                            $image.Save((Join-Path $OutputDirectory "csri-$Stage.png"), [Drawing.Imaging.ImageFormat]::Png)
+                            return
+                        }
+                    }
+                } finally { $image.Dispose() }
+            }
+            Start-Sleep -Milliseconds 80
+        }
+        Save-Screenshot "csri-$Stage-failed"
+        throw "CSRI drawing or compositor was incorrect ($Stage)"
+    }
+
+    Wait-CsriDrawing 'before-menu'
+    $fitButton = Wait-ControlRect '适应'
+    [void][GpuiDesktop]::SetCursorPos([int]($fitButton.Left + $fitButton.Width / 2), [int]($fitButton.Top + $fitButton.Height / 2))
+    [GpuiDesktop]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [GpuiDesktop]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Wait-CsriDrawing 'menu-open' -Covered
+    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    [void][GpuiDesktop]::SetCursorPos([int]$fitButton.Left, [int]($fitButton.Top - 12))
+    Wait-CsriDrawing 'after-menu'
+
+    $null = Invoke-Bridge @{ op = 'command'; name = 'app/about' }
+    $null = Wait-ControlRect '项目与发布版本'
+    Wait-CsriDrawing 'modal-open' -Covered
+    Press-Control '关闭' -Last
+    Wait-CsriDrawing 'after-modal'
+
+    $null = Invoke-Bridge @{ op = 'command'; name = 'video/play' }
+    Wait-CsriDrawing 'playing' -Playing
+    $null = Invoke-Bridge @{ op = 'command'; name = 'video/stop' }
+    $null = Invoke-Bridge @{ op = 'seek'; frame = 0 }
+    Wait-CsriDrawing 'paused-again'
+    $null = Invoke-Bridge @{ op = 'open'; kind = 'subtitle'; path = $demoPath }
+
     Press-Control '时间平移'
     Switch-ToToolWindow 'Neo Aegisub · 时间平移'
     $initialBounds = Wait-ControlRect '平移时长' -Kind Edit
@@ -670,7 +783,7 @@ with path.open('wb') as out:
     }
     Assert-Clean $base
     @{ actual_windows_desktop = $true; native_video_frames_differ = $true; native_video_click_through = $true;
-       visible_amount_field = $true; exact_form_shift_ms = 1250;
+       native_csri_paused_before_and_after_dropdown = $true; visible_amount_field = $true; exact_form_shift_ms = 1250;
        undo_restores_clean_document = $true; independent_history_scroll = $true; two_column_cards = $true;
        narrow_window_stacks_cards = $true } |
         ConvertTo-Json | Set-Content (Join-Path $OutputDirectory 'result.json')
