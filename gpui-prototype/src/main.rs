@@ -67,7 +67,7 @@ use video_timeline::VideoTimeline;
 
 use document_panels::{DocumentDetails, DocumentPanels, LibraryDetails};
 
-use command_catalog::{Catalog, populate_menu, subtitle_context_menu};
+use command_catalog::{Catalog, ResolvedMenuItem, populate_menu, subtitle_context_menu};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -143,6 +143,39 @@ impl gpui_kit::Action for RunCommand {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct DisabledMenuCommand;
+
+// AppKit validates NSMenuItems against registered GPUI actions; binding disabled
+// items to an unregistered action keeps them greyed out in the native menu bar.
+impl gpui_kit::Action for DisabledMenuCommand {
+    fn boxed_clone(&self) -> Box<dyn gpui_kit::Action> {
+        Box::new(Self)
+    }
+
+    fn partial_eq(&self, other: &dyn gpui_kit::Action) -> bool {
+        other.as_any().is::<Self>()
+    }
+
+    fn name(&self) -> &'static str {
+        "aegisub::DisabledMenuCommand"
+    }
+
+    fn name_for_type() -> &'static str
+    where
+        Self: Sized,
+    {
+        "aegisub::DisabledMenuCommand"
+    }
+
+    fn build(_: Value) -> Result<Box<dyn gpui_kit::Action>>
+    where
+        Self: Sized,
+    {
+        Ok(Box::new(Self))
+    }
+}
+
 fn dropped_kind(path: &std::path::Path) -> Option<&'static str> {
     let extension = path
         .extension()
@@ -158,67 +191,35 @@ fn dropped_kind(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-fn menu_label(text: &str) -> String {
-    let label = text.split('\t').next().unwrap_or(text).replace('&', "");
-    let label = label.trim();
-    match label {
-        "File" => "文件",
-        "Edit" => "编辑",
-        "View" => "视图",
-        "Subtitle" => "字幕",
-        "Timing" => "时间",
-        "Video" => "视频",
-        "Audio" => "音频",
-        "Automation" => "自动化",
-        "Help" => "帮助",
-        _ => label,
-    }
-    .to_owned()
-}
-
-fn native_menu_items(catalog: &Catalog, submenu: &str) -> Vec<gpui_kit::MenuItem> {
-    let mut items = Vec::new();
-    for entry in catalog.menu(submenu) {
-        if !entry.submenu.is_empty() {
-            let children = native_menu_items(catalog, &entry.submenu);
-            if !children.is_empty() {
-                items.push(gpui_kit::MenuItem::submenu(
-                    gpui_kit::Menu::new(menu_label(&entry.text)).items(children),
-                ));
-            }
-            continue;
-        }
-        if entry.command.is_empty() {
-            if !matches!(items.last(), Some(gpui_kit::MenuItem::Separator)) {
-                items.push(gpui_kit::MenuItem::separator());
-            }
-            continue;
-        }
-        let Some(command) = catalog.command(&entry.command) else {
-            continue;
-        };
-        if !command.can_invoke() {
-            continue;
-        }
-        let label = if entry.text.is_empty() {
-            command.label.clone()
-        } else {
-            menu_label(&entry.text)
-        };
-        items.push(
-            gpui_kit::MenuItem::action(
-                label,
-                RunCommand {
-                    name: command.name.clone(),
-                },
-            )
-            .checked(command.active),
-        );
-    }
-    while matches!(items.last(), Some(gpui_kit::MenuItem::Separator)) {
-        items.pop();
-    }
+fn native_menu_items(items: &[ResolvedMenuItem]) -> Vec<gpui_kit::MenuItem> {
     items
+        .iter()
+        .map(|item| match item {
+            ResolvedMenuItem::Command {
+                name,
+                label,
+                enabled,
+                checked,
+                ..
+            } => {
+                if *enabled {
+                    gpui_kit::MenuItem::action(label.clone(), RunCommand { name: name.clone() })
+                        .checked(*checked)
+                } else {
+                    gpui_kit::MenuItem::action(label.clone(), DisabledMenuCommand)
+                        .checked(*checked)
+                        .disabled(true)
+                }
+            }
+            ResolvedMenuItem::DisabledLabel(label) => {
+                gpui_kit::MenuItem::action(label.clone(), DisabledMenuCommand).disabled(true)
+            }
+            ResolvedMenuItem::Submenu { label, items } => gpui_kit::MenuItem::submenu(
+                gpui_kit::Menu::new(label.clone()).items(native_menu_items(items)),
+            ),
+            ResolvedMenuItem::Separator => gpui_kit::MenuItem::separator(),
+        })
+        .collect()
 }
 
 /// macOS puts the menu bar in the system bar rather than inside the window.
@@ -248,18 +249,10 @@ fn install_native_menus(catalog: &Catalog, cx: &mut App) {
             },
         ),
     ])];
-    for entry in catalog.menu("main") {
-        if entry.submenu.is_empty()
-            || entry.submenu == "main/window"
-            || entry.special == "automation"
-        {
-            continue;
-        }
-        let items = native_menu_items(catalog, &entry.submenu);
-        if items.is_empty() {
-            continue;
-        }
-        menus.push(gpui_kit::Menu::new(menu_label(&entry.text)).items(items));
+    for section in catalog.main_menus() {
+        menus.push(
+            gpui_kit::Menu::new(section.label).items(native_menu_items(&section.items)),
+        );
     }
     cx.set_menus(menus);
 }
@@ -4679,7 +4672,7 @@ impl Workspace {
                             _ => {}
                         }
                     }
-                    if payload["op"] == "preferences"
+                    if matches!(payload["op"].as_str(), Some("preferences" | "open" | "save"))
                         || (payload["op"] == "command"
                             && payload["name"]
                                 .as_str()
@@ -8039,33 +8032,11 @@ impl Workspace {
             gpui_kit::base::Transition::new(Duration::from_millis(100)), window, cx);
         let mut index = 0usize;
         let mut menus = div().h_flex().items_center().gap_1().flex_shrink_0();
-        for entry in self.catalog.menu("main") {
-            if entry.special == "window" || entry.submenu == "main/window" {
-                continue;
-            }
-            let catalog = self.catalog.clone();
+        for section in self.catalog.main_menus() {
             let weak = cx.weak_entity();
             let refresh_weak = weak.clone();
-            let original_label = entry.text.replace('&', "");
-            let label = match original_label.as_str() {
-                "File" => "文件",
-                "Edit" => "编辑",
-                "View" => "视图",
-                "Subtitle" => "字幕",
-                "Timing" => "时间",
-                "Video" => "视频",
-                "Audio" => "音频",
-                "Automation" => "自动化",
-                "Help" => "帮助",
-                _ => &original_label,
-            }
-            .to_owned();
-            let submenu = entry.submenu.clone();
-            let entries = if entry.special == "automation" {
-                vec![entry]
-            } else {
-                catalog.menu(&submenu)
-            };
+            let label = section.label;
+            let items = section.items;
             let rows = self.menu_rows.clone();
             let menu_index = index;
             index += 1;
@@ -8105,8 +8076,7 @@ impl Workspace {
                     .dropdown_menu(move |menu, window, cx| {
                         populate_menu(
                             menu,
-                            entries.clone(),
-                            catalog.clone(),
+                            items.clone(),
                             weak.clone(),
                             window,
                             cx,
@@ -10345,7 +10315,22 @@ fn command_changes_catalog_without_revision(name: &str) -> bool {
     name.starts_with("audio/opt/")
         || name == "audio/karaoke"
         || name.starts_with("audio/view/")
+        || name.starts_with("audio/open")
+        || name == "audio/close"
+        || name.starts_with("keyframe/")
+        || name.starts_with("timecode/")
+        || name.starts_with("video/open")
+        || name == "video/close"
+        || name.starts_with("video/aspect/")
+        || name.starts_with("video/playback/rate/")
+        || name.starts_with("recent/")
+        || name.starts_with("subtitle/save")
+        || name.starts_with("subtitle/open")
+        || name == "subtitle/close"
+        || name == "subtitle/new"
+        || name.starts_with("am/reload")
         || name.starts_with("app/toggle/")
+        || name.starts_with("app/theme/")
         || name.starts_with("video/tool/")
         || name == "video/show_overscan"
         || name == "app/language"

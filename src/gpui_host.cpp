@@ -186,10 +186,27 @@ public:
 		for (auto& argument : storage) argv.push_back(argument.data());
 		argv.push_back(nullptr);
 
+		char **child_env = environ;
+#if defined(__APPLE__)
+		// libmpv's Cocoa backend replaces NSApp.applicationIconImage with the
+		// mpv icon unless MPVBUNDLE=true tells it the host owns an app bundle.
+		char mpv_bundle[] = "MPVBUNDLE=true";
+		std::vector<char *> envp;
+		if (environ) {
+			for (char **entry = environ; *entry; ++entry) {
+				if (std::string_view(*entry).starts_with("MPVBUNDLE=")) continue;
+				envp.push_back(*entry);
+			}
+		}
+		envp.push_back(mpv_bundle);
+		envp.push_back(nullptr);
+		child_env = envp.data();
+#endif
+
 		pid_t child = 0;
 		posix_spawn_file_actions_t actions;
 		posix_spawn_file_actions_init(&actions);
-		int const result = posix_spawn(&child, program.c_str(), &actions, nullptr, argv.data(), environ);
+		int const result = posix_spawn(&child, program.c_str(), &actions, nullptr, argv.data(), child_env);
 		posix_spawn_file_actions_destroy(&actions);
 		if (result != 0) return false;
 		pid = child;

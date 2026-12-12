@@ -22,19 +22,17 @@ resrc = [
 
 conf_platform = ''
 hotkey_platform = ''
-menu_platform = 'default_menu_platform.json'
 if host_machine.system() == 'windows'
     conf_platform = 'win/default_config.json'
 elif host_machine.system() == 'darwin'
     conf_platform = 'osx/default_config.json'
     hotkey_platform = 'osx/default_hotkey.json'
-    menu_platform = 'osx/default_menu.json'
 endif
 
 config_resources = [
     ['default_config.json', conf_platform],
     ['default_hotkey.json', hotkey_platform],
-    ['default_menu.json', menu_platform],
+    ['default_menu.json', 'default_menu_platform.json'],
 ]
 
 merged_resources = {}

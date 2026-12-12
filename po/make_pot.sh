@@ -31,7 +31,7 @@ find ../src ../src/command -name '*.cpp' -o -name '*.h' \
   | sed 's/CHARSET/UTF-8/' \
   > aegisub.pot
 
-for f in default_menu.json default_menu_platform.json osx/default_menu.json; do
+for f in default_menu.json default_menu_platform.json; do
     sed '/"text"/!d;s/^.*"tlcontext" : \("[^"]*"\).*"text" : \("[^"]*"\).*$/default_menu.json|0|\1|\2/;s/^.*"text" : \("[^"]*"\).*$/default_menu.json|0||\1/' ../src/libresrc/"$f" \
       | append_str
 done

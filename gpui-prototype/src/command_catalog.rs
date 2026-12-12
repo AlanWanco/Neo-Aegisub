@@ -123,33 +123,256 @@ impl Catalog {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default()
     }
+
+    pub fn main_menus(&self) -> Vec<ResolvedMenuSection> {
+        let mut sections = Vec::new();
+        for entry in self.menu("main") {
+            if entry.special == "window" || entry.submenu == "main/window" {
+                continue;
+            }
+            let items = if entry.special == "automation" {
+                self.resolve_automation()
+            } else if !entry.submenu.is_empty() {
+                self.resolve_menu(&entry.submenu)
+            } else if !entry.recent.is_empty() {
+                self.resolve_recent(&entry.recent)
+            } else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            let label = if entry.text.is_empty() && !entry.recent.is_empty() {
+                recent_menu_label(&entry.recent).to_owned()
+            } else {
+                menu_label(&entry.text)
+            };
+            sections.push(ResolvedMenuSection { label, items });
+        }
+        sections
+    }
+
+    pub fn resolve_menu(&self, name: &str) -> Vec<ResolvedMenuItem> {
+        let entries = self.menu(name);
+        self.resolve_entries(&entries)
+    }
+
+    pub fn resolve_entries(&self, entries: &[MenuEntry]) -> Vec<ResolvedMenuItem> {
+        let mut items = Vec::new();
+        for entry in entries {
+            if !entry.command.is_empty() {
+                let Some(command) = self.command(&entry.command) else {
+                    continue;
+                };
+                if command.surface == "internal" {
+                    continue;
+                }
+                let mut label = if entry.text.is_empty() {
+                    command.label.clone()
+                } else {
+                    menu_label(&entry.text)
+                };
+                if command.surface == "dialog" || command.surface == "wx-control" {
+                    label.push_str(&format!(" · {}", command.surface_label()));
+                }
+                items.push(ResolvedMenuItem::Command {
+                    name: command.name.clone(),
+                    label,
+                    enabled: command.can_invoke(),
+                    checked: command.active,
+                    truncate: command.name.starts_with("recent/"),
+                });
+            } else if !entry.submenu.is_empty() {
+                let children = self.resolve_menu(&entry.submenu);
+                if !children.is_empty() {
+                    items.push(ResolvedMenuItem::Submenu {
+                        label: menu_label(&entry.text),
+                        items: children,
+                    });
+                }
+            } else if !entry.recent.is_empty() {
+                let label = if entry.text.is_empty() {
+                    recent_menu_label(&entry.recent).to_owned()
+                } else {
+                    menu_label(&entry.text)
+                };
+                items.push(ResolvedMenuItem::Submenu {
+                    label,
+                    items: self.resolve_recent(&entry.recent),
+                });
+            } else if entry.special == "automation" {
+                let children = self.resolve_automation();
+                if !children.is_empty() {
+                    items.push(ResolvedMenuItem::Submenu {
+                        label: menu_label(&entry.text),
+                        items: children,
+                    });
+                }
+            } else if !items.is_empty() && !matches!(items.last(), Some(ResolvedMenuItem::Separator))
+            {
+                items.push(ResolvedMenuItem::Separator);
+            }
+        }
+        while matches!(items.last(), Some(ResolvedMenuItem::Separator)) {
+            items.pop();
+        }
+        items
+    }
+
+    fn resolve_recent(&self, kind: &str) -> Vec<ResolvedMenuItem> {
+        let prefix = format!("recent/{}/", kind.to_ascii_lowercase());
+        let mut matching: Vec<&CommandInfo> = self
+            .commands
+            .iter()
+            .filter(|command| command.enabled && command.name.starts_with(&prefix))
+            .collect();
+        matching.sort_by(|left, right| {
+            recent_index(&left.name, &prefix)
+                .cmp(&recent_index(&right.name, &prefix))
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        if matching.is_empty() {
+            return vec![ResolvedMenuItem::DisabledLabel("暂无最近记录".to_owned())];
+        }
+        matching
+            .into_iter()
+            .map(|command| ResolvedMenuItem::Command {
+                name: command.name.clone(),
+                label: command.label.clone(),
+                enabled: command.can_invoke(),
+                checked: command.active,
+                truncate: true,
+            })
+            .collect()
+    }
+
+    fn resolve_automation(&self) -> Vec<ResolvedMenuItem> {
+        let mut items = Vec::new();
+        for name in ["am/manager", "am/reload", "am/reload/autoload"] {
+            if let Some(command) = self.command(name) {
+                if command.surface == "internal" {
+                    continue;
+                }
+                items.push(ResolvedMenuItem::Command {
+                    name: command.name.clone(),
+                    label: command.label.clone(),
+                    enabled: command.can_invoke(),
+                    checked: command.active,
+                    truncate: false,
+                });
+            }
+        }
+        let mut macros: Vec<&CommandInfo> = self
+            .commands
+            .iter()
+            .filter(|command| command.name.starts_with("automation/lua/"))
+            .collect();
+        macros.sort_by(|left, right| {
+            left.label
+                .to_lowercase()
+                .cmp(&right.label.to_lowercase())
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        if !macros.is_empty() {
+            if !items.is_empty() {
+                items.push(ResolvedMenuItem::Separator);
+            }
+            for command in macros {
+                items.push(ResolvedMenuItem::Command {
+                    name: command.name.clone(),
+                    label: command.label.clone(),
+                    enabled: command.can_invoke(),
+                    checked: command.active,
+                    truncate: false,
+                });
+            }
+        }
+        if items.is_empty() {
+            items.push(ResolvedMenuItem::DisabledLabel("暂无自动化脚本".to_owned()));
+        }
+        items
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedMenuSection {
+    pub label: String,
+    pub items: Vec<ResolvedMenuItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedMenuItem {
+    Command {
+        name: String,
+        label: String,
+        enabled: bool,
+        checked: bool,
+        truncate: bool,
+    },
+    DisabledLabel(String),
+    Submenu {
+        label: String,
+        items: Vec<ResolvedMenuItem>,
+    },
+    Separator,
+}
+
+pub fn menu_label(text: &str) -> String {
+    let label = text.split('\t').next().unwrap_or(text).replace('&', "");
+    let label = label.trim();
+    match label {
+        "File" => "文件",
+        "Edit" => "编辑",
+        "View" => "视图",
+        "Subtitle" => "字幕",
+        "Timing" => "时间",
+        "Video" => "视频",
+        "Audio" => "音频",
+        "Automation" => "自动化",
+        "Help" => "帮助",
+        _ => label,
+    }
+    .to_owned()
+}
+
+fn recent_menu_label(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "subtitle" => "最近打开的项目",
+        "video" => "最近打开的视频",
+        "audio" => "最近打开的音频",
+        "timecodes" => "最近打开的时间码",
+        "keyframes" => "最近打开的关键帧",
+        _ => "最近打开",
+    }
+}
+
+fn recent_index(name: &str, prefix: &str) -> usize {
+    name.strip_prefix(prefix)
+        .and_then(|rest| rest.parse::<usize>().ok())
+        .unwrap_or(usize::MAX)
 }
 
 pub fn populate_menu(
     mut menu: PopupMenu,
-    items: Vec<MenuEntry>,
-    catalog: Arc<Catalog>,
+    items: Vec<ResolvedMenuItem>,
     workspace: gpui_kit::WeakEntity<Workspace>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     for item in items {
-        if !item.command.is_empty() {
-            if let Some(command) = catalog.command(&item.command) {
-                let name = item.command.clone();
-                let mut label = if item.text.is_empty() {
-                    command.label.clone()
-                } else {
-                    item.text.replace('&', "")
-                };
-                if command.surface == "dialog" || command.surface == "wx-control" {
-                    label.push_str(&format!(" · {}", command.surface_label()));
-                }
+        match item {
+            ResolvedMenuItem::Command {
+                name,
+                label,
+                enabled,
+                checked,
+                truncate,
+            } => {
                 let weak = workspace.clone();
                 // Recent entries are file names of arbitrary length; a plain
                 // label would push the popup past its max width, so they get a
                 // shrinkable cell that ends in an ellipsis instead.
-                let base = if name.starts_with("recent/") {
+                let base = if truncate {
                     let text = label.clone();
                     PopupMenuItem::element(move |_, _| {
                         gpui_kit::div()
@@ -162,8 +385,8 @@ pub fn populate_menu(
                     PopupMenuItem::new(label)
                 };
                 menu = menu.item(
-                    base.disabled(!command.can_invoke())
-                        .checked(command.active)
+                    base.disabled(!enabled)
+                        .checked(checked)
                         .on_click(move |_, _, cx| {
                             let _ = weak.update(cx, |view, cx| {
                                 view.invoke(json!({"op":"command", "name":name}), cx);
@@ -171,65 +394,22 @@ pub fn populate_menu(
                         }),
                 );
             }
-        } else if !item.submenu.is_empty()
-            || !item.recent.is_empty()
-            || item.special == "automation"
-        {
-            let children = if !item.submenu.is_empty() {
-                catalog.menu(&item.submenu)
-            } else if item.special == "automation" {
-                catalog
-                    .commands
-                    .iter()
-                    .filter(|command| {
-                        command.name.starts_with("automation/lua/")
-                            || matches!(
-                                command.name.as_str(),
-                                "am/manager" | "am/reload" | "am/reload/autoload"
-                            )
-                    })
-                    .map(|command| MenuEntry {
-                        command: command.name.clone(),
-                        ..Default::default()
-                    })
-                    .collect()
-            } else {
-                let prefix = format!("recent/{}/", item.recent.to_lowercase());
-                catalog
-                    .commands
-                    .iter()
-                    .filter(|command| command.enabled && command.name.starts_with(&prefix))
-                    .map(|command| MenuEntry {
-                        command: command.name.clone(),
-                        ..Default::default()
-                    })
-                    .collect()
-            };
-            let label = if item.text.is_empty() {
-                "Recent".to_owned()
-            } else {
-                item.text.replace('&', "")
-            };
-            let catalog = catalog.clone();
-            let weak = workspace.clone();
-            menu = menu.submenu(label, window, cx, move |menu, window, cx| {
-                populate_menu(
-                    menu,
-                    children.clone(),
-                    catalog.clone(),
-                    weak.clone(),
-                    window,
-                    cx,
-                )
-            });
-        } else {
-            menu = menu.separator();
+            ResolvedMenuItem::DisabledLabel(label) => {
+                menu = menu.item(PopupMenuItem::new(label).disabled(true));
+            }
+            ResolvedMenuItem::Submenu { label, items } => {
+                let weak = workspace.clone();
+                menu = menu.submenu(label, window, cx, move |menu, window, cx| {
+                    populate_menu(menu, items.clone(), weak.clone(), window, cx)
+                });
+            }
+            ResolvedMenuItem::Separator => {
+                menu = menu.separator();
+            }
         }
     }
     menu.scrollable(true).max_h(gpui_kit::px(580.))
 }
-
-/// Read validation after selecting the context row, so multi-line commands use
 /// the same selection and enablement as the legacy grid menu.
 pub fn subtitle_context_menu(
     menu: PopupMenu,
@@ -272,8 +452,7 @@ pub fn subtitle_context_menu(
                 menu.rebuild(window, cx, |menu, window, cx| {
                     populate_menu(
                         menu,
-                        catalog.menu("grid_context"),
-                        catalog,
+                        catalog.resolve_menu("grid_context"),
                         workspace,
                         window,
                         cx,
@@ -291,4 +470,228 @@ pub fn subtitle_context_menu(
     })
     .detach();
     menu.label("读取菜单…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(name: &str, label: &str, enabled: bool) -> CommandInfo {
+        CommandInfo {
+            name: name.to_owned(),
+            label: label.to_owned(),
+            help: String::new(),
+            enabled,
+            active: false,
+            shortcut: String::new(),
+            surface: "native".to_owned(),
+        }
+    }
+
+    #[test]
+    fn recent_items_sort_numerically_and_keep_ampersands() {
+        let mut commands = Vec::new();
+        for index in [10, 2, 0, 11, 1] {
+            commands.push(command(
+                &format!("recent/subtitle/{index}"),
+                &format!("ep{index:02}_A&B.ass"),
+                true,
+            ));
+        }
+        commands.push(command("recent/subtitle/12", "disabled.ass", false));
+
+        let mut menus = BTreeMap::new();
+        menus.insert("main/file".to_owned(), json!([{ "recent": "Subtitle" }]));
+        let catalog = Catalog {
+            commands,
+            menus,
+            bindings: Vec::new(),
+            always_hotkeys: false,
+        };
+
+        let resolved = catalog.resolve_menu("main/file");
+        assert_eq!(
+            resolved,
+            vec![ResolvedMenuItem::Submenu {
+                label: "最近打开的项目".to_owned(),
+                items: vec![
+                    ResolvedMenuItem::Command {
+                        name: "recent/subtitle/0".to_owned(),
+                        label: "ep00_A&B.ass".to_owned(),
+                        enabled: true,
+                        checked: false,
+                        truncate: true,
+                    },
+                    ResolvedMenuItem::Command {
+                        name: "recent/subtitle/1".to_owned(),
+                        label: "ep01_A&B.ass".to_owned(),
+                        enabled: true,
+                        checked: false,
+                        truncate: true,
+                    },
+                    ResolvedMenuItem::Command {
+                        name: "recent/subtitle/2".to_owned(),
+                        label: "ep02_A&B.ass".to_owned(),
+                        enabled: true,
+                        checked: false,
+                        truncate: true,
+                    },
+                    ResolvedMenuItem::Command {
+                        name: "recent/subtitle/10".to_owned(),
+                        label: "ep10_A&B.ass".to_owned(),
+                        enabled: true,
+                        checked: false,
+                        truncate: true,
+                    },
+                    ResolvedMenuItem::Command {
+                        name: "recent/subtitle/11".to_owned(),
+                        label: "ep11_A&B.ass".to_owned(),
+                        enabled: true,
+                        checked: false,
+                        truncate: true,
+                    },
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn empty_recent_renders_disabled_placeholder_and_custom_title() {
+        let mut menus = BTreeMap::new();
+        menus.insert(
+            "main/file".to_owned(),
+            json!([
+                { "recent": "Subtitle" },
+                { "recent": "Video", "text": "Open &Recent Video" }
+            ]),
+        );
+        let catalog = Catalog {
+            commands: Vec::new(),
+            menus,
+            bindings: Vec::new(),
+            always_hotkeys: false,
+        };
+
+        let resolved = catalog.resolve_menu("main/file");
+        assert_eq!(
+            resolved,
+            vec![
+                ResolvedMenuItem::Submenu {
+                    label: "最近打开的项目".to_owned(),
+                    items: vec![ResolvedMenuItem::DisabledLabel("暂无最近记录".to_owned())],
+                },
+                ResolvedMenuItem::Submenu {
+                    label: "Open Recent Video".to_owned(),
+                    items: vec![ResolvedMenuItem::DisabledLabel("暂无最近记录".to_owned())],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn main_menus_align_disabled_automation_and_filter_internal() {
+        let mut internal = command("app/launch/gpui", "Launch GPUI", true);
+        internal.surface = "internal".to_owned();
+        let mut checked = command("app/display/full", "Full", true);
+        checked.active = true;
+        let mut macro_b = command("automation/lua/b", "Beta", true);
+        macro_b.surface = "automation".to_owned();
+        let mut macro_a = command("automation/lua/a", "Alpha", true);
+        macro_a.surface = "automation".to_owned();
+
+        let mut menus = BTreeMap::new();
+        menus.insert(
+            "main".to_owned(),
+            json!([
+                { "submenu": "main/view", "text": "Vie&w" },
+                { "special": "automation", "text": "A&utomation" },
+                { "submenu": "main/window", "text": "Window" }
+            ]),
+        );
+        menus.insert(
+            "main/view".to_owned(),
+            json!([
+                {},
+                { "command": "app/launch/gpui" },
+                { "command": "video/close" },
+                {},
+                {},
+                { "command": "app/display/full" },
+                {}
+            ]),
+        );
+        let catalog = Catalog {
+            commands: vec![
+                internal,
+                command("video/close", "Close Video", false),
+                checked,
+                command("am/reload", "Reload", true),
+                command("am/manager", "Manager", true),
+                macro_b,
+                macro_a,
+            ],
+            menus,
+            bindings: Vec::new(),
+            always_hotkeys: false,
+        };
+
+        let sections = catalog.main_menus();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].label, "视图");
+        assert_eq!(
+            sections[0].items,
+            vec![
+                ResolvedMenuItem::Command {
+                    name: "video/close".to_owned(),
+                    label: "Close Video".to_owned(),
+                    enabled: false,
+                    checked: false,
+                    truncate: false,
+                },
+                ResolvedMenuItem::Separator,
+                ResolvedMenuItem::Command {
+                    name: "app/display/full".to_owned(),
+                    label: "Full".to_owned(),
+                    enabled: true,
+                    checked: true,
+                    truncate: false,
+                },
+            ]
+        );
+        assert_eq!(sections[1].label, "自动化");
+        assert_eq!(
+            sections[1].items,
+            vec![
+                ResolvedMenuItem::Command {
+                    name: "am/manager".to_owned(),
+                    label: "Manager".to_owned(),
+                    enabled: true,
+                    checked: false,
+                    truncate: false,
+                },
+                ResolvedMenuItem::Command {
+                    name: "am/reload".to_owned(),
+                    label: "Reload".to_owned(),
+                    enabled: true,
+                    checked: false,
+                    truncate: false,
+                },
+                ResolvedMenuItem::Separator,
+                ResolvedMenuItem::Command {
+                    name: "automation/lua/a".to_owned(),
+                    label: "Alpha".to_owned(),
+                    enabled: true,
+                    checked: false,
+                    truncate: false,
+                },
+                ResolvedMenuItem::Command {
+                    name: "automation/lua/b".to_owned(),
+                    label: "Beta".to_owned(),
+                    enabled: true,
+                    checked: false,
+                    truncate: false,
+                },
+            ]
+        );
+    }
 }
