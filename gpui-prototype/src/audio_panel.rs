@@ -2,7 +2,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::{Duration, Instant}};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Disableable;
+use gpui_kit::base::{Disableable, Selectable};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::{
     Icon, StyledExt, Theme,
@@ -1242,7 +1242,9 @@ impl AudioPanel {
                 .py(gpui_kit::px(3.))
                 .disabled(!state.loaded)
                 .tooltip("在波形上显示当前字幕前一条、后一条或全部字幕的范围")
-                .child(format!("范围 {}", INACTIVE_LINE_SHORT[inactive]))
+                .accessibility_label(format!("前后范围：{}", INACTIVE_LINE_SHORT[inactive]))
+                .child(Icon::new(IconName::Rows3).size(px(15.)))
+                .child(INACTIVE_LINE_SHORT[inactive])
                 .child(
                     Icon::new(IconName::ChevronDown)
                         .size(px(14.))
@@ -1643,13 +1645,23 @@ impl AudioPanel {
                         );
                     })),
             )
-            .child(crate::page::with_tooltip(
-                crate::page::toggle_chip(cx, "audio-volume-link", "联动", state.linked, !state.loaded)
+            .child(
+                Button::new("audio-volume-link")
+                    .rounded(px(999.))
+                    .small()
+                    .w(px(32.))
+                    .h(px(28.))
+                    .icon(if state.linked { IconName::Link } else { IconName::Unlink })
+                    .accessibility_label("音量与波形增益联动")
+                    .tooltip("音量与波形增益联动：开启后播放音量跟随增益，关闭后可独立调节")
+                    .outline()
+                    .selected(state.linked)
+                    .toggled(state.linked)
+                    .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.invoke(json!({"op":"command", "name":"audio/opt/vertical_link"}), cx);
                     })),
-                "音量与波形增益联动：开启后播放音量跟随增益，关闭后可独立调节",
-            ));
+            );
         let mut karaoke = div().v_flex().gap_2().flex_shrink_0();
         if state.karaoke {
             let mut syllables = div().flex().flex_wrap().gap_2();

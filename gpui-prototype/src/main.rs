@@ -1183,6 +1183,8 @@ struct VideoView {
     pointer: Option<(f32, f32)>,
     /// Painted size of the picture area, read by the pan gesture.
     bounds: std::rc::Rc<std::cell::RefCell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
+    screenshot_bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
+    screenshot_hold: Option<gpui_kit::Task<()>>,
 }
 
 impl Default for VideoView {
@@ -1199,6 +1201,8 @@ impl Default for VideoView {
             pan_drag: None,
             pointer: None,
             bounds: Default::default(),
+            screenshot_bounds: Default::default(),
+            screenshot_hold: None,
         }
     }
 }
@@ -4666,6 +4670,9 @@ impl Workspace {
                             }
                             Some("line_fields") => view.properties_dirty = false,
                             Some("command") => {
+                                if payload["name"] == "video/frame/save" {
+                                    view.status = "截图已保存为 PNG".into();
+                                }
                                 view.pending_text_selection = Some(view.snapshot.text_selection);
                                 cx.notify();
                             }
@@ -4896,6 +4903,7 @@ impl Workspace {
         self.video_view.source_size = None;
         self.video_view.pan = (0., 0.);
         self.video_view.pan_drag = None;
+        self.video_view.screenshot_hold = None;
     }
 
     /// Ratio between the fitted picture and the frame's native pixels.
@@ -8633,6 +8641,73 @@ impl Workspace {
             .unwrap_or_default()
     }
 
+    fn hold_screenshot_button(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let panel = self.active_panel;
+        let timer = cx.background_executor().timer(Duration::from_millis(500));
+        self.video_view.screenshot_hold = Some(cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.video_view.screenshot_hold = None;
+                    let preview_open = view.active_panel == panel
+                        && (panel != Panel::Subtitles || (view.show_video && !view.video_popped));
+                    let bounds = view.video_view.screenshot_bounds.get();
+                    if preview_open
+                        && view.snapshot.video
+                        && window.is_window_active()
+                        && bounds.contains(&window.mouse_position())
+                    {
+                        view.invoke(json!({"op": "command", "name": "video/frame/save"}), cx);
+                    }
+                });
+            });
+        }));
+    }
+
+    fn render_screenshot_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::{ClickEvent, MouseButton};
+
+        let bounds = self.video_view.screenshot_bounds.clone();
+        div()
+            .flex_shrink_0()
+            .on_children_prepainted(move |children, _, _| bounds.set(children[0]))
+            .child(
+                Button::new("video-screenshot")
+                    .rounded(px(999.))
+                    .small()
+                    .icon(IconName::Camera)
+                    .accessibility_label("截图")
+                    .tooltip("左键复制带字幕截图 · 右键复制无字幕截图 · 长按保存 PNG")
+                    .ghost()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, window, cx| view.hold_screenshot_button(window, cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, _| view.video_view.screenshot_hold = None),
+                    )
+                    .map(|mut button| {
+                        button.interactivity().on_aux_click(cx.listener(
+                            |view, event: &ClickEvent, _, cx| {
+                                if event.is_right_click() {
+                                    view.copy_video_frame("raw", cx);
+                                }
+                            },
+                        ));
+                        button
+                    })
+                    .on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
+                        // A completed hold has already consumed the mouse press.
+                        if !matches!(event, ClickEvent::Mouse(_))
+                            || view.video_view.screenshot_hold.take().is_some()
+                        {
+                            view.copy_video_frame("display", cx);
+                        }
+                    })),
+            )
+    }
+
     fn render_player(
         &self,
         window: &Window,
@@ -8660,8 +8735,8 @@ impl Workspace {
         let controls = div()
             .h_flex()
             .gap_1()
+            .flex_wrap()
             .items_center()
-            .flex_shrink_0()
             .child(
                 Button::new("video-content-out")
                     .rounded(gpui_kit::px(999.))
@@ -8819,12 +8894,11 @@ impl Workspace {
                         view.invoke(json!({"op":"command", "name":"video/show_overscan"}), cx)
                     })),
             );
-        // Title and controls share one row: the title names the card, the
-        // controls act on the picture and disappear with it, so an empty card
-        // is a plain title over a stretched placeholder instead of a stack of
-        // buttons that do nothing.
+        // Keep the camera with the title when the picture controls wrap.
         let header = div()
             .h_flex()
+            .flex_wrap()
+            .justify_between()
             .items_center()
             .gap_2()
             .px_2()
@@ -8833,28 +8907,34 @@ impl Workspace {
             .rounded_t(px(crate::workspace_theme::RADIUS_LG - 1.))
             .bg(p.surface)
             .text_color(p.text)
-            .child(Icon::new(IconName::Play).size(px(14.)).text_color(p.muted))
             .child({
                 let popped = self.detached == Some(Panel::Video);
                 div()
-                    .id("video-surface-title")
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
                     .flex_shrink_0()
-                    .text_size(px(12.))
-                    .font_semibold()
-                    .when(!popped, |title| {
-                        title
-                            .cursor_pointer()
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.open_tool(Panel::Video, cx, |_, _| {});
-                                view.video_popped = true;
-                                cx.notify();
-                            }))
+                    .child(Icon::new(IconName::Play).size(px(14.)).text_color(p.muted))
+                    .child(
+                        div()
+                            .id("video-surface-title")
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .when(!popped, |title| {
+                                title.cursor_pointer().on_click(cx.listener(|view, _, _, cx| {
+                                    view.open_tool(Panel::Video, cx, |_, _| {});
+                                    view.video_popped = true;
+                                    cx.notify();
+                                }))
+                            })
+                            .child(if popped { "视频" } else { "视频预览" }),
+                    )
+                    .when(self.snapshot.video, |title| {
+                        title.child(self.render_screenshot_button(cx))
                     })
-                    .child(if popped { "视频" } else { "视频预览" })
             })
-            .when(self.snapshot.video, |row| {
-                row.child(div().flex_1()).child(controls)
-            });
+            .when(self.snapshot.video, |row| row.child(controls));
         // The seek bar is not built here: `Timeline::render` owns it so it can
         // sit on the seam between this readout and the transport row.
         div()

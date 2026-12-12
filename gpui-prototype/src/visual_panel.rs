@@ -183,33 +183,6 @@ impl VisualPanel {
                         .into_any_element()
                 }),
         );
-        if self.tool == "vector_clip" {
-            for (mode, label) in [
-                (0, "控制点"),
-                (1, "直线"),
-                (2, "贝塞尔"),
-                (3, "转换"),
-                (4, "插点"),
-                (5, "删点"),
-                (6, "手绘"),
-                (7, "平滑手绘"),
-            ] {
-                bar = bar.child(
-                    Button::new(format!("visual-vector-{mode}"))
-                        .icon(IconName::Asterisk)
-                        .rounded(gpui_kit::px(999.))
-                        .small()
-                        .px(gpui_kit::px(13.))
-                        .py(gpui_kit::px(3.))
-                        .label(label)
-                        .ghost()
-                        .when(edit && mode == self.subtool, |button| button.primary())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.select_visual_tool("vector_clip", Some(mode), cx);
-                        })),
-                );
-            }
-        }
         if self.tool == "drag" && edit {
             bar = bar.child(
                 Button::new("visual-toggle-move")
@@ -226,12 +199,18 @@ impl VisualPanel {
         }
         let view_bar = crate::page::toolbar(
             [
-                ("visual-view-pan", "画面拖动", ViewTool::Pan),
-                ("visual-view-zoom", "画面缩放", ViewTool::Zoom),
+                ("visual-view-pan", "画面拖动", IconName::Move, ViewTool::Pan),
+                (
+                    "visual-view-zoom",
+                    "画面缩放",
+                    IconName::ZoomIn,
+                    ViewTool::Zoom,
+                ),
             ]
             .into_iter()
-            .map(|(id, label, mode)| {
+            .map(|(id, label, icon, mode)| {
                 Button::new(id)
+                    .icon(icon)
                     .rounded(gpui_kit::px(999.))
                     .small()
                     .px(gpui_kit::px(13.))
@@ -245,7 +224,40 @@ impl VisualPanel {
                     .into_any_element()
             }),
         );
-        div().flex().flex_col().w_full().gap_2().child(bar).child(view_bar)
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_2()
+            .child(bar)
+            .when(self.tool == "vector_clip", |toolbar| {
+                let subtools = crate::page::toolbar(
+                    ["控制点", "直线", "贝塞尔", "转换", "插点", "删点", "手绘", "平滑手绘"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(mode, label)| {
+                            Button::new(format!("visual-vector-{mode}"))
+                                .rounded(px(999.))
+                                .small()
+                                .px(px(9.))
+                                .py(px(3.))
+                                .label(label)
+                                .ghost()
+                                .when(edit && mode == self.subtool, |button| button.primary())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.select_visual_tool("vector_clip", Some(mode), cx);
+                                }))
+                                .into_any_element()
+                        }),
+                )
+                .ml_3()
+                .pl_2()
+                .gap_1()
+                .border_l_2()
+                .border_color(crate::workspace_theme::Palette::current(cx).border);
+                toolbar.child(subtools)
+            })
+            .child(view_bar)
     }
 
     /// Draws the recorded commands over the picture and forwards pointer

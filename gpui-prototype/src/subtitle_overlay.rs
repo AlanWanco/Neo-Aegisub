@@ -349,14 +349,6 @@ mod platform {
                 msg_send::<SelObjArg>()(root, selector(c"addSublayer:"), layer);
 
                 msg_send::<SelVoid>()(parent_window, selector(c"retain"));
-                msg_send::<SelChildWindow>()(
-                    parent_window,
-                    selector(c"addChildWindow:ordered:"),
-                    native,
-                    NS_WINDOW_ABOVE,
-                );
-                msg_send::<SelObjArg>()(native, selector(c"orderOut:"), ptr::null_mut());
-                msg_send::<SelVoid>()(parent_window, selector(c"makeKeyWindow"));
                 Ok(Self {
                     parent,
                     parent_window,
@@ -410,6 +402,15 @@ mod platform {
                     self.frame = Some(screen);
                 }
                 self.layout(viewport, picture);
+                // orderOut: detaches the layer, so reattach after hiding it.
+                if !self.visible {
+                    msg_send::<SelChildWindow>()(
+                        self.parent_window,
+                        selector(c"addChildWindow:ordered:"),
+                        self.window,
+                        NS_WINDOW_ABOVE,
+                    );
+                }
                 // mpv raises its own window when it returns after an overlay.
                 msg_send::<SelObjArg>()(self.window, selector(c"orderFront:"), ptr::null_mut());
                 self.visible = true;
@@ -516,11 +517,6 @@ mod platform {
         pub fn detach(&mut self) {
             self.drop_image();
             unsafe {
-                msg_send::<SelObjArg>()(
-                    self.parent_window,
-                    selector(c"removeChildWindow:"),
-                    self.window,
-                );
                 msg_send::<SelObjArg>()(self.window, selector(c"orderOut:"), ptr::null_mut());
                 msg_send::<SelVoid>()(self.window, selector(c"close"));
                 msg_send::<SelVoid>()(self.parent_window, selector(c"release"));

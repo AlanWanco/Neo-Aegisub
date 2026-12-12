@@ -520,7 +520,8 @@ impl MpvSurface {
             *pending = None;
             self.shared.load_generation.fetch_add(1, Ordering::AcqRel);
         }
-        self.command(&["loadfile", path, "replace"])?;
+        // Reset selection on each load. The editor adds its ASS explicitly.
+        self.command(&["loadfile", path, "replace", "-1", "sid=no,secondary-sid=no"])?;
         self.path = path.to_owned();
         self.seek_at = None;
         self.paused_at = None;
@@ -832,15 +833,15 @@ mod platform {
         }
     }
 
-    /// mpv's NSWindow, attached to GPUI's window once it exists.
+    /// mpv's NSWindow, attached to GPUI's window while visible.
     pub struct Video {
         /// GPUI's NSView; its window is the parent of `child`.
         parent: *mut c_void,
         /// Unique mpv window title (contains the handle address) used to find `child`.
         title: String,
-        /// mpv's NSWindow, attached as a child of `parent_window`. Null until found.
+        /// mpv's NSWindow, null until found.
         child: *mut c_void,
-        /// Retained while `child` is attached; released by `detach`.
+        /// Retained while the native video window is managed by this surface.
         parent_window: *mut c_void,
         /// Whether the child window is currently shown.
         visible: bool,
@@ -862,11 +863,19 @@ mod platform {
 
         /// mpv options that route its picture to this window.
         pub fn options(&self) -> Vec<(&'static str, String)> {
-            vec![("title", self.title.clone())]
+            vec![
+                ("title", self.title.clone()),
+                // mpv's hover title bar checks its own border option.
+                ("border", "no".into()),
+                // GPUI sizes the preview. Do not let mpv resize its window
+                // again when the decoder reports the video's dimensions.
+                ("auto-window-resize", "no".into()),
+                ("keepaspect-window", "no".into()),
+            ]
         }
 
-        /// Attaches mpv's window as a borderless, mouse-transparent child of the
-        /// GPUI window. Returns false if GPUI's window is not available yet.
+        /// Prepares mpv's borderless, mouse-transparent window and keeps its
+        /// parent alive. Returns false if GPUI's window is not available yet.
         fn attach(&mut self, child: *mut c_void) -> bool {
             let parent_window = unsafe { msg_send::<SelObj>()(self.parent, selector(c"window")) };
             if parent_window.is_null() {
@@ -876,12 +885,7 @@ mod platform {
                 msg_send::<SelVoid>()(parent_window, selector(c"retain"));
                 msg_send::<SelUsizeArg>()(child, selector(c"setStyleMask:"), 0);
                 msg_send::<SelBool>()(child, selector(c"setIgnoresMouseEvents:"), 1);
-                msg_send::<SelChildWindow>()(
-                    parent_window,
-                    selector(c"addChildWindow:ordered:"),
-                    child,
-                    NS_WINDOW_ABOVE,
-                );
+                msg_send::<SelBool>()(child, selector(c"setHasShadow:"), 0);
                 msg_send::<SelObjArg>()(child, selector(c"orderOut:"), ptr::null_mut());
                 // mpv may have taken key status when it created its window; give it back to GPUI.
                 msg_send::<SelVoid>()(parent_window, selector(c"makeKeyWindow"));
@@ -893,9 +897,8 @@ mod platform {
             true
         }
 
-        /// Places mpv's window over `bounds` and shows or hides it. Attaches the
-        /// window the first time it is found; until then this is retried on every
-        /// call. Only changed values reach AppKit.
+        /// Places mpv's window over `bounds` and shows or hides it. Window
+        /// discovery is retried until mpv creates it.
         pub fn place(&mut self, bounds: Bounds<Pixels>, visible: bool) {
             if self.child.is_null() {
                 let found = find_window(&self.title);
@@ -917,12 +920,21 @@ mod platform {
                 self.frame = Some(screen);
             }
             if self.visible != visible {
-                let sel = if visible {
-                    c"orderFront:"
-                } else {
-                    c"orderOut:"
-                };
-                unsafe { msg_send::<SelObjArg>()(self.child, selector(sel), ptr::null_mut()) };
+                unsafe {
+                    if visible {
+                        // orderOut: removes a child from its parent. Restore
+                        // ownership every time the preview returns on screen.
+                        msg_send::<SelChildWindow>()(
+                            self.parent_window,
+                            selector(c"addChildWindow:ordered:"),
+                            self.child,
+                            NS_WINDOW_ABOVE,
+                        );
+                        msg_send::<SelObjArg>()(self.child, selector(c"orderFront:"), ptr::null_mut());
+                    } else {
+                        msg_send::<SelObjArg>()(self.child, selector(c"orderOut:"), ptr::null_mut());
+                    }
+                }
                 self.visible = visible;
             }
         }
@@ -934,11 +946,6 @@ mod platform {
                 // Detach on the main thread now, so the child window is no longer
                 // part of GPUI's window before mpv (on the helper thread) closes it.
                 unsafe {
-                    msg_send::<SelObjArg>()(
-                        self.parent_window,
-                        selector(c"removeChildWindow:"),
-                        self.child,
-                    );
                     msg_send::<SelObjArg>()(self.child, selector(c"orderOut:"), ptr::null_mut());
                     msg_send::<SelVoid>()(self.parent_window, selector(c"release"));
                 }
