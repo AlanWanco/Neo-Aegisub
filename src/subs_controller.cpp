@@ -201,6 +201,7 @@ void SubsController::Save(agi::fs::path const& filename, const char *encoding) {
 		throw agi::InvalidInputException("Unknown file type.");
 
 	int old_autosaved_commit_id = autosaved_commit_id, old_saved_commit_id = saved_commit_id;
+	auto old_filename = this->filename;
 	try {
 		autosaved_commit_id = saved_commit_id = commit_id;
 
@@ -216,6 +217,10 @@ void SubsController::Save(agi::fs::path const& filename, const char *encoding) {
 	catch (...) {
 		autosaved_commit_id = old_autosaved_commit_id;
 		saved_commit_id = old_saved_commit_id;
+		if (this->filename != old_filename) {
+			this->filename = std::move(old_filename);
+			context->project->SetSubtitlesFilename(this->filename);
+		}
 		throw;
 	}
 

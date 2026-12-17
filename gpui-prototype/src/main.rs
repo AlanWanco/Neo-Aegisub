@@ -522,6 +522,13 @@ struct Progress {
     cancellable: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DocumentAction {
+    Quit,
+    New,
+    Close,
+}
+
 /// A warning the host could not show itself because it has no wx window.
 #[derive(Clone, Debug, Deserialize)]
 struct Notice {
@@ -532,6 +539,8 @@ struct Notice {
     /// Preference that silences this warning; empty for one-off notices.
     #[serde(default)]
     suppress: String,
+    #[serde(skip)]
+    action: Option<DocumentAction>,
     /// Host-selected button row; "unsaved" asks the user to resolve edits.
     #[serde(default)]
     kind: String,
@@ -1061,11 +1070,23 @@ fn transformed_picture(
     }
 }
 
-fn escape_line_breaks(text: String, soft: bool) -> String {
-    if !text.contains('\n') {
-        return text;
+fn ass_offset(text: &str, pos: usize) -> usize {
+    let prefix = &text[..pos];
+    if !prefix.contains(['\r', '\n']) {
+        return pos;
     }
-    text.replace('\n', if soft { "\\n" } else { "\\N" })
+    escape_line_breaks(prefix.to_owned(), false).len()
+}
+
+fn escape_line_breaks(text: String, soft: bool) -> String {
+    let br = if soft { "\\n" } else { "\\N" };
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace(['\r', '\n'], br)
+    } else if text.contains('\n') {
+        text.replace('\n', br)
+    } else {
+        text
+    }
 }
 
 /// Whether a row survives the search box. Shared by the list and by the
@@ -1687,12 +1708,6 @@ struct Workspace {
     properties_dirty: bool,
     /// 边距/图层/效果 这一排低频字段是否展开。
     properties_more: bool,
-    /// Set when the user answered "save" on the unsaved-changes card: quit as
-    /// soon as the document comes back clean.
-    quit_after_save: bool,
-    /// Command to run once the document is clean again, e.g. closing it after
-    /// the user chose "save" on the unsaved-changes card.
-    after_save: Option<String>,
     /// 视图菜单里的容器开关：字幕区始终在，音频条和视频预览各自可选。
     show_audio: bool,
     show_video: bool,
@@ -1867,11 +1882,7 @@ impl Workspace {
                     if *shift {
                         return;
                     }
-                    let text = this.editor_text(cx);
-                    let id = this.selected_line;
-                    let ids = this.snapshot.selected.clone();
-                    this.editor_dirty_line = id;
-                    this.invoke(json!({"op":"edit", "id":id, "ids":ids, "text":text}), cx);
+                    // invoke flushes a real draft before advancing, even for a multi-selection.
                     this.invoke(json!({"op":"command", "name":"grid/line/next/create"}), cx);
                     return;
                 }
@@ -2027,8 +2038,6 @@ impl Workspace {
             property_inputs,
             properties_dirty: false,
             properties_more: false,
-            quit_after_save: false,
-            after_save: None,
             show_audio: true,
             show_video: true,
             video_popped: false,
@@ -2093,13 +2102,7 @@ impl Workspace {
                 serde_json::from_str(&snapshot.appearance.grid_widths).unwrap_or_default();
             self.subtitle_widths_loaded = true;
         }
-        // "保存" on the unsaved-changes card only deferred the quit until the
-        // host confirms the document is clean again.
-        if self.quit_after_save && !snapshot.modified {
-            self.quit_after_save = false;
-            cx.quit();
-            return;
-        }
+        let was_playing = self.snapshot.playing || self.snapshot.audio.playing;
         if !snapshot.notices.is_empty() {
             self.notices.extend(snapshot.notices.iter().cloned());
         }
@@ -2203,7 +2206,7 @@ impl Workspace {
             self.editor_dirty_line = -1;
         } else if self.editor_dirty_line == selected {
             if let Some(line) = snapshot.lines.iter().find(|line| line.id == selected) {
-                if self.editor.read(cx).value().as_ref() == line.text {
+                if self.editor_text(cx) == line.text {
                     self.editor_dirty_line = -1;
                 }
             }
@@ -2214,15 +2217,10 @@ impl Workspace {
         if self.audio.follow_playback(&self.snapshot.audio) {
             self.audio.sync_viewport(cx);
         }
-        if self.snapshot.playing || self.snapshot.audio.playing {
+        if !was_playing && (self.snapshot.playing || self.snapshot.audio.playing) {
             self.poll_wake.wake();
         }
         self.sync_script_dialog(cx);
-        if !self.snapshot.modified {
-            if let Some(action) = self.after_save.take() {
-                self.invoke(json!({"op": "command", "name": action, "direct": true}), cx);
-            }
-        }
         if catalog_immediate {
             self.refresh_catalog(cx);
         } else if catalog_debounced {
@@ -2464,7 +2462,47 @@ impl Workspace {
         .detach();
     }
 
-    fn save_file_as(&mut self, cx: &mut Context<Self>) {
+    fn has_unsaved_changes(&self) -> bool {
+        self.snapshot.modified || self.editor_dirty_line >= 0
+    }
+
+    fn request_document_action(&mut self, action: DocumentAction, cx: &mut Context<Self>) {
+        if !self.has_unsaved_changes() {
+            self.finish_document_action(action, cx);
+            return;
+        }
+        if self.notices.iter().any(|notice| notice.action.is_some()) {
+            return;
+        }
+        let name = std::path::Path::new(&self.snapshot.file)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "无标题".to_owned());
+        self.notices.push(Notice {
+            title: "未保存的更改".to_owned(),
+            body: format!("{name} 有未保存的修改。"),
+            action: Some(action),
+            suppress: String::new(),
+            kind: "unsaved".to_owned(),
+            choices: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    fn finish_document_action(&mut self, action: DocumentAction, cx: &mut Context<Self>) {
+        let name = match action {
+            DocumentAction::Quit => return cx.quit(),
+            DocumentAction::New => "subtitle/new",
+            DocumentAction::Close => "subtitle/close",
+        };
+        self.submit(json!({"op":"command", "name":name}), None, cx);
+    }
+
+    fn save_document(&mut self, save_as: bool, action: Option<DocumentAction>, cx: &mut Context<Self>) {
+        if !save_as && self.snapshot.can_save {
+            self.submit(json!({"op":"command", "name":"subtitle/save"}), action, cx);
+            return;
+        }
         let filename = std::path::Path::new(&self.snapshot.file)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -2479,8 +2517,9 @@ impl Workspace {
                 .await
             {
                 let _ = weak.update(cx, |view, cx| {
-                    view.invoke(
+                    view.submit(
                         json!({"op":"save_as", "path":file.path().to_string_lossy(), "overwrite":true}),
+                        action,
                         cx,
                     )
                 });
@@ -4234,8 +4273,7 @@ impl Workspace {
     }
 
     fn invoke(&mut self, mut payload: Value, cx: &mut Context<Self>) {
-        let direct = payload["direct"].as_bool().unwrap_or(false);
-        if payload["op"] == "command" && !direct {
+        if payload["op"] == "command" {
             if let Some((tool, subtool)) = payload["name"]
                 .as_str()
                 .and_then(visual_panel::command_tool)
@@ -4243,26 +4281,9 @@ impl Workspace {
                 self.follow_visual_command(tool, subtool, cx);
             }
             match payload["name"].as_str() {
-                // These two belong to the front end: the host would answer them
-                // by opening its own wx window or frame.
-                Some("app/exit") => {
-                    cx.quit();
-                    return;
-                }
-                Some(name @ ("subtitle/new" | "subtitle/close")) => {
-                    if self.snapshot.modified {
-                        self.after_save = Some(name.to_owned());
-                        self.invoke(
-                            json!({"op": "command", "name": "subtitle/save", "direct": true}),
-                            cx,
-                        );
-                        self.status = "正在保存修改，保存完成后继续".to_owned();
-                        cx.notify();
-                    } else {
-                        self.invoke(json!({"op": "command", "name": name, "direct": true}), cx);
-                    }
-                    return;
-                }
+                Some("app/exit") => return self.request_document_action(DocumentAction::Quit, cx),
+                Some("subtitle/new") => return self.request_document_action(DocumentAction::New, cx),
+                Some("subtitle/close") => return self.request_document_action(DocumentAction::Close, cx),
                 Some("app/new_window") => {
                     self.open_new_window(cx);
                     return;
@@ -4450,14 +4471,8 @@ impl Workspace {
                     self.pick_file("timecodes", cx);
                     return;
                 }
-                Some("subtitle/save/as") => {
-                    self.save_file_as(cx);
-                    return;
-                }
-                Some("subtitle/save") if !self.snapshot.can_save => {
-                    self.save_file_as(cx);
-                    return;
-                }
+                Some("subtitle/save/as") => return self.save_document(true, None, cx),
+                Some("subtitle/save") => return self.save_document(false, None, cx),
                 Some(
                     name @ ("app/display/subs"
                     | "app/display/video_subs"
@@ -4617,11 +4632,26 @@ impl Workspace {
         }
         if payload["op"] == "command" && self.selected_line >= 0 {
             let range = self.editor.read(cx).selected_range();
-            payload["text_selection"] = json!([range.start, range.end]);
+            // The host indexes the escaped ASS text in UTF-8 bytes.
+            let raw = self.editor.read(cx).value();
+            let start = ass_offset(&raw, range.start);
+            let end = if range.is_empty() { start } else { ass_offset(&raw, range.end) };
+            payload["text_selection"] = json!([start, end]);
         }
+        self.submit(payload, None, cx);
+    }
+
+    // Only the result of this request may continue a save/discard action.
+    fn submit(&mut self, payload: Value, action: Option<DocumentAction>, cx: &mut Context<Self>) {
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
-        let draft = self.pending_draft(cx);
+        let draft = if payload["op"] == "edit" || payload["op"] == "notice_discard" {
+            self.pending_edits.fetch_add(1, Ordering::Relaxed);
+            None
+        } else {
+            self.pending_draft(cx)
+        };
+        let generation = self.pending_edits.load(Ordering::Relaxed);
         cx.spawn(async move |_, cx| {
             if let Some(draft) = draft {
                 if let Err(error) = bridge.call(draft).await {
@@ -4633,6 +4663,17 @@ impl Workspace {
             if let Some(view) = weak.upgrade() {
                 let _ = view.update(cx, |view, cx| {
                     if succeeded {
+                        if let Some(action) = action {
+                            if generation == view.pending_edits.load(Ordering::Relaxed) && !view.snapshot.modified {
+                                if payload["op"] == "notice_discard" {
+                                    view.editor_dirty_line = -1;
+                                }
+                                if !view.has_unsaved_changes() {
+                                    view.finish_document_action(action, cx);
+                                    return;
+                                }
+                            }
+                        }
                         match payload["op"].as_str() {
                             Some("script_info") => view
                                 .document
@@ -4701,7 +4742,7 @@ impl Workspace {
         }
         self.pending_edits.fetch_add(1, Ordering::Relaxed);
         Some(
-            json!({"op":"edit", "id":self.selected_line, "ids":self.snapshot.selected, "text":self.editor.read(cx).value().to_string()}),
+            json!({"op":"edit", "id":self.selected_line, "ids":self.snapshot.selected, "text":self.editor_text(cx)}),
         )
     }
 
@@ -7694,7 +7735,8 @@ impl Workspace {
                 self.editor
                     .update(cx, |state, cx| state.replace(text, window, cx));
                 self.editor_dirty_line = self.selected_line;
-                self.invoke(json!({"op":"edit", "id":self.selected_line, "ids":self.snapshot.selected, "text":self.editor.read(cx).value().to_string()}), cx);
+                let text = self.editor_text(cx);
+                self.invoke(json!({"op":"edit", "id":self.selected_line, "ids":self.snapshot.selected, "text":text}), cx);
                 cx.stop_propagation();
                 return;
             }
@@ -11149,6 +11191,15 @@ impl Render for Workspace {
                             .gap_2()
                             .when(notice.kind == "unsaved", |row| {
                                 row.child(
+                                    Button::new("notice-cancel")
+                                        .label("取消")
+                                        .ghost()
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.notices.remove(0);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     Button::new("notice-save")
                                         .label("保存")
                                         .primary()
@@ -11156,11 +11207,7 @@ impl Render for Workspace {
                                         .px(px(13.))
                                         .py(px(3.))
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.invoke(
-                                                json!({"op":"command","name":"subtitle/save"}),
-                                                cx,
-                                            );
-                                            view.quit_after_save = true;
+                                            view.save_document(false, view.notices[0].action, cx);
                                             view.notice_suppress = false;
                                             if !view.notices.is_empty() {
                                                 view.notices.remove(0);
@@ -11176,10 +11223,7 @@ impl Render for Workspace {
                                         .py(px(3.))
                                         .ghost()
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.invoke(
-                                                json!({"op":"command","name":"subtitle/save/as"}),
-                                                cx,
-                                            );
+                                            view.save_document(true, view.notices[0].action, cx);
                                             view.notice_suppress = false;
                                             if !view.notices.is_empty() {
                                                 view.notices.remove(0);
@@ -11195,13 +11239,8 @@ impl Render for Workspace {
                                         .py(px(3.))
                                         .ghost()
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.invoke(json!({"op":"notice_discard"}), cx);
+                                            view.submit(json!({"op":"notice_discard"}), view.notices[0].action, cx);
                                             view.notice_suppress = false;
-                                            // Quitting here would race the bridge
-                                            // call: the host would still consider
-                                            // the file dirty and prompt a hidden
-                                            // wx dialog. Quit once it reports clean.
-                                            view.quit_after_save = true;
                                             if !view.notices.is_empty() {
                                                 view.notices.remove(0);
                                             }
@@ -11479,25 +11518,11 @@ fn open_workspace(
                     }
                 }
                 view.update(cx, |view, cx| {
-                    if view.detached.is_some() || !view.snapshot.modified {
+                    if view.detached.is_some() || !view.has_unsaved_changes() {
                         view.cancel_script_dialog(cx);
                         return true;
                     }
-                    if view.notices.iter().any(|notice| notice.kind == "unsaved") {
-                        return false;
-                    }
-                    let name = std::path::Path::new(&view.snapshot.file)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "无标题".to_owned());
-                    view.notices.push(Notice {
-                        title: "未保存的更改".to_owned(),
-                        body: format!("{name} 有未保存的修改。"),
-                        suppress: String::new(),
-                        kind: "unsaved".to_owned(),
-                        choices: Vec::new(),
-                    });
-                    cx.notify();
+                    view.request_document_action(DocumentAction::Quit, cx);
                     false
                 })
             });
@@ -11701,6 +11726,24 @@ fn main() -> Result<()> {
         endpoint.context("missing --bridge endpoint; launch this prototype from Neo Aegisub")?;
     let token = token.context("missing --token; launch this prototype from Neo Aegisub")?;
     run(endpoint, token)
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::{ass_offset, escape_line_breaks};
+
+    #[test]
+    fn caret_after_multiline_paste_is_a_valid_ass_byte_offset() {
+        let text = "甲\r\n乙\n丙";
+        assert_eq!(ass_offset(text, "甲\r\n乙\n".len()), r"甲\N乙\N".len());
+    }
+
+    #[test]
+    fn pasted_line_breaks_survive_ass_serialization() {
+        let text = "甲\r\n乙\n丙\r丁\\N戊";
+        assert_eq!(escape_line_breaks(text.into(), false), r"甲\N乙\N丙\N丁\N戊");
+        assert_eq!(escape_line_breaks(text.into(), true), r"甲\n乙\n丙\n丁\N戊");
+    }
 }
 
 #[cfg(test)]

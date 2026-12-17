@@ -68,6 +68,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <libaegisub/path.h>
@@ -610,8 +611,8 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		{
 			std::lock_guard<std::mutex> lock(notice_mutex);
 			ev_rev = events_revision;
-			pending_events = !pending_notices.empty() || !pending_commands.empty()
-				|| !pending_status.empty() || progress_state.active || script_dialog != nullptr;
+			// Persistent status, progress and dialogs are tracked by events_revision.
+			pending_events = !pending_notices.empty() || !pending_commands.empty();
 		}
 		TimeRange const audio_range = context->audioController->GetPrimaryPlaybackRange();
 		std::ostringstream out;
@@ -733,8 +734,6 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 					}
 					out << ']';
 				}
-				if (!notice.kind.empty())
-					out << ",\"kind\":" << quote_json(notice.kind);
 				out << '}';
 			}
 			pending_notices.clear();
@@ -806,34 +805,40 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 	}
 
 
+	// Validate the entire selection before changing any row. Include the active
+	// row even when the caller omitted it from ids.
+	char const *ResolveRows(json::Object const& object, int id, std::vector<AssDialogue *>& rows, AssDialogue *&active) {
+		std::unordered_set<int> targets{id};
+		if (auto ids = object.find("ids"); ids != object.end()) {
+			for (auto const& item : static_cast<json::Array const&>(ids->second))
+				targets.insert(static_cast<int>(static_cast<json::Integer const&>(item)));
+		}
+		rows.reserve(targets.size());
+		for (auto& line : context->ass->Events) {
+			if (!targets.erase(line.Id)) continue;
+			if (line.Id == id) active = &line;
+			rows.push_back(&line);
+			if (targets.empty()) return nullptr;
+		}
+		return active ? R"({"ok":false,"error":"selected line no longer exists"})"
+		              : R"({"ok":false,"error":"line no longer exists"})";
+	}
+
 	std::string Select(json::Object const& object) {
 		auto id_it = object.find("id");
 		if (id_it == object.end())
 			return R"({"ok":false,"error":"missing line id"})";
 		int id = static_cast<int>(static_cast<json::Integer const&>(id_it->second));
-		Selection selected;
-		if (auto ids = object.find("ids"); ids != object.end()) {
-			for (auto const& item : static_cast<json::Array const&>(ids->second)) {
-				int const selected_id = static_cast<int>(static_cast<json::Integer const&>(item));
-				auto line = std::find_if(context->ass->Events.begin(), context->ass->Events.end(),
-					[&](auto const& line) { return line.Id == selected_id; });
-				if (line == context->ass->Events.end())
-					return R"({"ok":false,"error":"selected line no longer exists"})";
-				selected.insert(&*line);
-			}
-		}
-		for (auto& line : context->ass->Events) {
-			if (line.Id != id) continue;
-			selected.insert(&line);
-			context->selectionController->SetSelectionAndActive(std::move(selected), &line);
-			if (auto seek = object.find("double_click"); seek != object.end()
-				&& static_cast<bool const&>(seek->second)
-				&& OPT_GET("Video/Seek On Double Click")->GetBool()
-				&& context->project->VideoProvider())
-				context->videoController->JumpToTime(line.Start);
-			return R"({"ok":true})";
-		}
-		return R"({"ok":false,"error":"line no longer exists"})";
+		std::vector<AssDialogue *> rows;
+		AssDialogue *active = nullptr;
+		if (auto error = ResolveRows(object, id, rows, active)) return error;
+		context->selectionController->SetSelectionAndActive(Selection(rows.begin(), rows.end()), active);
+		if (auto seek = object.find("double_click"); seek != object.end()
+			&& static_cast<bool const&>(seek->second)
+			&& OPT_GET("Video/Seek On Double Click")->GetBool()
+			&& context->project->VideoProvider())
+			context->videoController->JumpToTime(active->Start);
+		return R"({"ok":true})";
 	}
 
 	std::string Edit(json::Object const& object) {
@@ -843,22 +848,9 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 			return R"({"ok":false,"error":"missing line id or text"})";
 		int id = static_cast<int>(static_cast<json::Integer const&>(id_it->second));
 		std::string const& text = text_it->second;
-		Selection selected;
-		if (auto ids = object.find("ids"); ids != object.end()) {
-			for (auto const& item : static_cast<json::Array const&>(ids->second)) {
-				int const selected_id = static_cast<int>(static_cast<json::Integer const&>(item));
-				auto line = std::find_if(context->ass->Events.begin(), context->ass->Events.end(),
-					[&](auto const& line) { return line.Id == selected_id; });
-				if (line == context->ass->Events.end())
-					return R"({"ok":false,"error":"selected line no longer exists"})";
-				selected.insert(&*line);
-			}
-		}
-		auto active = std::find_if(context->ass->Events.begin(), context->ass->Events.end(),
-			[&](auto const& line) { return line.Id == id; });
-		if (active == context->ass->Events.end())
-			return R"({"ok":false,"error":"line no longer exists"})";
-		selected.insert(&*active);
+		std::vector<AssDialogue *> selected;
+		AssDialogue *active = nullptr;
+		if (auto error = ResolveRows(object, id, selected, active)) return error;
 		bool changed = false;
 		for (auto line : selected) {
 			if (line->Text == text) continue;
@@ -867,7 +859,7 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		}
 		if (changed)
 			context->ass->Commit(_("GPUI subtitle edit"), AssFile::COMMIT_DIAG_TEXT, -1,
-				selected.size() == 1 ? *selected.begin() : nullptr);
+				selected.size() == 1 ? active : nullptr);
 		return changed ? R"({"ok":true})" : R"({"ok":true,"unchanged":true})";
 	}
 
