@@ -100,7 +100,7 @@ std::string Translation(agi::Context *context, json::Object const& request) {
 			if (!available.empty()) current = std::prev(available.end());
 		}
 	}
-	else if (action != "state") throw std::invalid_argument("unknown translation action");
+	else if (action != "state" && action != "inspect") throw std::invalid_argument("unknown translation action");
 
 	json::Object result;
 	result["ok"] = true;
@@ -110,8 +110,10 @@ std::string Translation(agi::Context *context, json::Object const& request) {
 	result["count"] = static_cast<int64_t>(available.size());
 	result["line_count"] = static_cast<int64_t>(context->ass->Events.size());
 	if (current != available.end()) {
-		context->selectionController->SetSelectionAndActive({current->line}, current->line);
-		if (seek) context->videoController->JumpToTime(current->line->Start);
+		if (action != "inspect") {
+			context->selectionController->SetSelectionAndActive({current->line}, current->line);
+			if (seek) context->videoController->JumpToTime(current->line->Start);
+		}
 		result["id"] = current->line->Id;
 		result["row"] = current->line->Row;
 		result["block"] = static_cast<int64_t>(current->index);

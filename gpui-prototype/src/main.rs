@@ -280,6 +280,15 @@ struct Line {
     display_text: String,
 }
 
+impl Line {
+    fn timing(&self, live: Option<(i64, i64, i64)>) -> (i64, i64) {
+        match live {
+            Some((id, start, end)) if id == self.id => (start, end),
+            _ => (self.start, self.end),
+        }
+    }
+}
+
 /// Space between subtitle list columns. Rows and the header both use it, so a
 /// column boundary lands on the same x in both.
 const COLUMN_GAP: f32 = 12.;
@@ -472,6 +481,30 @@ impl PlaybackSnapshot {
             modified: self.modified,
             dark: self.dark,
         }
+    }
+}
+
+#[derive(Default)]
+enum RefreshState {
+    #[default]
+    Idle,
+    Loading,
+    Queued,
+}
+
+impl RefreshState {
+    fn request(&mut self) -> bool {
+        if matches!(self, Self::Idle) {
+            *self = Self::Loading;
+            true
+        } else {
+            *self = Self::Queued;
+            false
+        }
+    }
+
+    fn finish(&mut self) -> bool {
+        matches!(std::mem::take(self), Self::Queued)
     }
 }
 
@@ -769,7 +802,7 @@ struct Snapshot {
     #[serde(default)]
     text_selection: [usize; 2],
     #[serde(default)]
-    lines: Vec<Line>,
+    lines: Arc<[Line]>,
     #[serde(default)]
     notices: Vec<Notice>,
     #[serde(default)]
@@ -1241,6 +1274,7 @@ struct Bridge {
     endpoint: String,
     token: String,
     pool: Arc<Mutex<Vec<TcpStream>>>,
+    poll_wake: PollWake,
 }
 
 const MAX_AUDIO_HEADER_BYTES: usize = 64 * 1024;
@@ -1253,6 +1287,7 @@ impl Bridge {
             endpoint,
             token,
             pool: Arc::new(Mutex::new(Vec::new())),
+            poll_wake: PollWake::default(),
         }
     }
 
@@ -1658,7 +1693,8 @@ struct Workspace {
     /// Set when a pointer gesture picked rows, so the resulting snapshot leaves
     /// the list where the user put it instead of pinning the row to the top.
     follow_suppressed: bool,
-    subtitle_filter_cache: Option<(u64, String, String, Arc<Vec<Line>>)>,
+    subtitle_filter_cache: Option<(String, Arc<Vec<usize>>)>,
+    autocommit_timing: Option<(i64, i64, i64)>,
     subtitle_editor_height: f32,
     /// Fixed columns shown before the subtitle text column.
     subtitle_columns: Vec<SubtitleColumn>,
@@ -1684,7 +1720,8 @@ struct Workspace {
     search: Entity<InputState>,
     command_search: Entity<InputState>,
     catalog: Arc<Catalog>,
-    catalog_loading: bool,
+    catalog_refresh: RefreshState,
+    document_refresh: RefreshState,
     document: DocumentPanels,
     audio: AudioPanel,
     timeline: VideoTimeline,
@@ -1985,7 +2022,7 @@ impl Workspace {
                 active: -1,
                 selected: vec![],
                 text_selection: [0, 0],
-                lines: vec![],
+                lines: Arc::default(),
             },
             video_epoch: 0,
             list_scroll_handle: gpui_kit::UniformListScrollHandle::new(),
@@ -1993,6 +2030,7 @@ impl Workspace {
             grid_drag_row: -1,
             follow_suppressed: false,
             subtitle_filter_cache: None,
+            autocommit_timing: None,
             subtitle_editor_height: 252.,
             subtitle_columns: vec![
                 SubtitleColumn::IdLayer,
@@ -2015,7 +2053,8 @@ impl Workspace {
             search,
             command_search,
             catalog: Arc::new(Catalog::default()),
-            catalog_loading: false,
+            catalog_refresh: RefreshState::Idle,
+            document_refresh: RefreshState::Idle,
             document,
             audio: AudioPanel::with_cursor(cx),
             timeline,
@@ -2096,17 +2135,32 @@ impl Workspace {
         }
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot, cx: &mut Context<Self>) {
         if !self.subtitle_widths_loaded {
             self.subtitle_column_widths =
                 serde_json::from_str(&snapshot.appearance.grid_widths).unwrap_or_default();
             self.subtitle_widths_loaded = true;
         }
         let was_playing = self.snapshot.playing || self.snapshot.audio.playing;
-        if !snapshot.notices.is_empty() {
-            self.notices.extend(snapshot.notices.iter().cloned());
+        // A tool's command reply can drain the same host queue as the main poll.
+        let notices = std::mem::take(&mut snapshot.notices);
+        let mut forwarded = std::mem::take(&mut snapshot.commands);
+        if self.detached.is_some() && (!notices.is_empty() || !forwarded.is_empty()) {
+            let commands = std::mem::take(&mut forwarded);
+            cx.defer(move |cx| {
+                if let Some(main) = MAIN_VIEW.with(|main| main.borrow().clone()) {
+                    let _ = main.update(cx, |view, cx| {
+                        view.notices.extend(notices);
+                        for name in commands {
+                            view.invoke(json!({"op":"command", "name":name}), cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        } else {
+            self.notices.extend(notices);
         }
-        let forwarded = snapshot.commands.clone();
         if snapshot.playing != self.snapshot.playing {
             self.visual.drawn = None;
             if snapshot.playing {
@@ -2182,8 +2236,16 @@ impl Workspace {
         let media_changed = snapshot.video_epoch != self.video_epoch
             || snapshot.video != self.snapshot.video
             || snapshot.aspect != self.snapshot.aspect;
-        if snapshot.revision != self.snapshot.revision {
+        if document_changed || snapshot.revision != self.snapshot.revision {
             self.subtitle_filter_cache = None;
+            if self.active_panel == Panel::Translation && self.translation.state.available {
+                let state = &self.translation.state;
+                match snapshot.lines.iter().find(|line| line.id == state.id) {
+                    None => self.translation.state = TranslationState::default(),
+                    Some(line) if line.text != state.line_text => self.translation_action("inspect", cx),
+                    _ => {}
+                }
+            }
         }
         if snapshot.video_epoch != self.video_epoch {
             // A new or unloaded video starts with its own picture, zoom and pan.
@@ -2212,6 +2274,7 @@ impl Workspace {
             }
         }
         self.last_state_sig = Some(snapshot.state_signature());
+        self.autocommit_timing = None;
         self.snapshot = snapshot;
         self.audio.sync_playback(&self.snapshot.audio, cx);
         if self.audio.follow_playback(&self.snapshot.audio) {
@@ -6081,15 +6144,7 @@ impl Workspace {
         if !state.autocommit || state.karaoke || self.selected_line < 0 {
             return;
         }
-        if let Some(line) = self
-            .snapshot
-            .lines
-            .iter_mut()
-            .find(|line| line.id == self.selected_line)
-        {
-            line.start = state.start;
-            line.end = state.end;
-        }
+        self.autocommit_timing = Some((self.selected_line, state.start, state.end));
     }
 
     fn schedule_catalog_refresh(&mut self, cx: &mut Context<Self>) {
@@ -7127,14 +7182,17 @@ impl Workspace {
                 let value = bridge.call(request).await?;
                 let state = serde_json::from_value::<TranslationState>(value)
                     .context("invalid translation state")?;
-                let snapshot = bridge.snapshot().await?;
+                let snapshot = if action == "inspect" { None } else { Some(bridge.snapshot().await?) };
                 Ok::<_, anyhow::Error>((state, snapshot))
             }
             .await;
             let _ = weak.update(cx, |view, cx| {
                 view.translation.loading = false;
                 match result {
-                    Ok((state, snapshot)) => {
+                    Ok((state, None)) => {
+                        view.translation.state = state;
+                    }
+                    Ok((state, Some(snapshot))) => {
                         let keep = state.boundary && matches!(action, "next" | "prev");
                         if !keep {
                             view.translation.pending_text = Some(String::new());
@@ -7279,10 +7337,9 @@ impl Workspace {
     }
 
     fn refresh_document(&mut self, cx: &mut Context<Self>) {
-        if self.document.loading {
+        if !self.document_refresh.request() {
             return;
         }
-        self.document.loading = true;
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
@@ -7294,7 +7351,9 @@ impl Workspace {
                         .context("invalid document details")
                 });
             let _ = weak.update(cx, |view, cx| {
-                view.document.loading = false;
+                if view.document_refresh.finish() {
+                    return view.refresh_document(cx);
+                }
                 match result {
                     Ok(details) => view.document.details = details,
                     Err(error) => view.status = format!("项目属性读取失败：{error}"),
@@ -7367,11 +7426,10 @@ impl Workspace {
     }
 
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
-        if self.catalog_loading {
+        self.catalog_debounce_seq.fetch_add(1, Ordering::Relaxed);
+        if !self.catalog_refresh.request() {
             return;
         }
-        self.catalog_loading = true;
-        self.catalog_debounce_seq.fetch_add(1, Ordering::Relaxed);
         let bridge = self.bridge.clone();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
@@ -7382,7 +7440,9 @@ impl Workspace {
                     serde_json::from_value::<Catalog>(value).context("invalid command catalog")
                 });
             let _ = weak.update(cx, |view, cx| {
-                view.catalog_loading = false;
+                if view.catalog_refresh.finish() {
+                    return view.refresh_catalog(cx);
+                }
                 match result {
                     Ok(catalog) => {
                         view.catalog = Arc::new(catalog);
@@ -7405,6 +7465,7 @@ impl Workspace {
         let Some(line) = current else {
             return;
         };
+        let (start, end) = line.timing(self.autocommit_timing);
         let mut fields = serde_json::Map::new();
         for (key, input) in &self.property_inputs {
             let value = input.read(cx).value().to_string();
@@ -7441,8 +7502,8 @@ impl Workspace {
                 }
             };
             let previous = match *key {
-                "start" => json!(line.start),
-                "end" => json!(line.end),
+                "start" => json!(start),
+                "end" => json!(end),
                 "layer" => json!(line.layer),
                 "style" => json!(line.style),
                 "actor" => json!(line.actor),
@@ -9193,37 +9254,18 @@ impl Workspace {
         let selected = self.snapshot.selected.clone();
         let weak = cx.weak_entity();
         let time_font = Theme::global(cx).mono_font_family.clone();
-        let filtered = self.search.read(cx).value().to_string();
-        let lower_filter = filtered.to_lowercase();
-        let cache_matches =
-            self.subtitle_filter_cache
-                .as_ref()
-                .is_some_and(|(revision, file, query, _)| {
-                    *revision == self.snapshot.revision
-                        && file == &self.snapshot.file
-                        && query == &lower_filter
-                });
-        if !cache_matches {
-            let visible = self
-                .snapshot
-                .lines
-                .iter()
-                .filter(|line| matches_subtitle_filter(line, &lower_filter))
-                .cloned()
+        let lines = self.snapshot.lines.clone();
+        let live_timing = self.autocommit_timing;
+        let query = self.search.read(cx).value().to_lowercase();
+        if query.is_empty() {
+            self.subtitle_filter_cache = None;
+        } else if self.subtitle_filter_cache.as_ref().is_none_or(|(old, _)| old != &query) {
+            let indices = lines.iter().enumerate()
+                .filter_map(|(i, line)| matches_subtitle_filter(line, &query).then_some(i))
                 .collect();
-            self.subtitle_filter_cache = Some((
-                self.snapshot.revision,
-                self.snapshot.file.clone(),
-                lower_filter.clone(),
-                Arc::new(visible),
-            ));
+            self.subtitle_filter_cache = Some((query, Arc::new(indices)));
         }
-        let visible = self
-            .subtitle_filter_cache
-            .as_ref()
-            .expect("subtitle filter cache was just populated")
-            .3
-            .clone();
+        let indices = self.subtitle_filter_cache.as_ref().map(|(_, rows)| rows.clone());
         let editor = Textarea::new(&self.editor)
             .aria_label("所选字幕文本")
             .bg(appearance.color("Colour/Subtitle/Background", p.inset))
@@ -9458,7 +9500,7 @@ impl Workspace {
                     })),
             );
         }
-        let row_count = visible.len();
+        let row_count = indices.as_ref().map_or(lines.len(), |rows| rows.len());
         let properties_rail =
             rail.map(|width| self.render_properties(Some(width), cx).into_any_element());
         // Without the side rail the inspector stacks under the editor, and the
@@ -9860,7 +9902,8 @@ impl Workspace {
                             cx.processor(move |_, range: Range<usize>, _, _| {
                                 range
                                     .map(|index| {
-                                        let line = visible[index].clone();
+                                        let line = &lines[indices.as_ref().map_or(index, |rows| rows[index])];
+                                        let (start, end) = line.timing(live_timing);
                                         let is_active = selected.contains(&line.id);
                                         let row_bg = if is_active && line.comment {
                                             selected_comment_bg
@@ -9869,8 +9912,8 @@ impl Workspace {
                                         } else if line.comment {
                                             comment_bg
                                         } else if highlight_visible
-                                            && line.start <= video_time
-                                            && video_time < line.end
+                                            && start <= video_time
+                                            && video_time < end
                                         {
                                             inframe_bg
                                         } else if line.row % 2 == 1 {
@@ -9992,7 +10035,8 @@ impl Workspace {
                                             subtitle_cell(
                                                 column,
                                                 *width,
-                                                &line,
+                                                line,
+                                                (start, end),
                                                 secondary_size,
                                                 time_font.clone(),
                                                 muted,
@@ -10036,7 +10080,7 @@ impl Workspace {
                                                 } else {
                                                     foreground
                                                 })
-                                                .child(line.display_text),
+                                                .child(line.display_text.clone()),
                                         )
                                         .context_menu({
                                             let weak = weak.clone();
@@ -10164,6 +10208,7 @@ fn subtitle_cell(
     column: SubtitleColumn,
     width: f32,
     line: &Line,
+    (start, end): (i64, i64),
     secondary_size: f32,
     time_font: gpui_kit::SharedString,
     muted: gpui_kit::Hsla,
@@ -10196,10 +10241,10 @@ fn subtitle_cell(
             let range = match frame_rate {
                 Some(fps) => format!(
                     "{} → {}",
-                    (line.start as f64 * fps / 1000.).round() as i64,
-                    (line.end as f64 * fps / 1000.).round() as i64
+                    (start as f64 * fps / 1000.).round() as i64,
+                    (end as f64 * fps / 1000.).round() as i64
                 ),
-                None => format!("{} → {}", format_time(line.start), format_time(line.end)),
+                None => format!("{} → {}", format_time(start), format_time(end)),
             };
             cell()
                 .font_family(time_font)
@@ -11472,7 +11517,7 @@ fn open_workspace(
             }
             cx.activate(true);
             window.activate_window();
-            let poll_wake = PollWake::default();
+            let poll_wake = bridge.poll_wake.clone();
             let workspace = cx.new(|cx| {
                 let mut view = Workspace::new(bridge.clone(), poll_wake.clone(), window, cx);
                 if let Some(panel) = detached {
@@ -11542,6 +11587,12 @@ fn open_workspace(
                 view.refresh_document(cx);
             });
             let weak = workspace.downgrade();
+            let cursor = workspace.read(cx).audio.cursor();
+            let surface = cx.new(|_| WorkspaceSurface { workspace, cursor });
+            if detached.is_some() {
+                poll_wake.wake();
+                return cx.new(|cx| Root::new(surface, window, cx));
+            }
             let poll_bridge = bridge.clone();
             cx.spawn(async move |cx| {
                 let mut failing_since: Option<Instant> = None;
@@ -11606,6 +11657,7 @@ fn open_workspace(
                                         }
                                     }
                                 }
+                                sync_tool_windows(&weak, playback, cx);
                             }
                             Err(error) => {
                                 let since = *failing_since.get_or_insert_with(Instant::now);
@@ -11630,15 +11682,34 @@ fn open_workspace(
                 }
             })
             .detach();
-            let cursor = workspace.read(cx).audio.cursor();
-            let surface = cx.new(|_| WorkspaceSurface { workspace, cursor });
             cx.new(|cx| Root::new(surface, window, cx))
         },
     )
 }
 
-/// Opens one tool in its own window. The window keeps its own bridge
-/// connection, so it stays in sync with the document in every other window.
+fn sync_tool_windows(
+    main: &gpui_kit::WeakEntity<Workspace>,
+    playback: PlaybackSnapshot,
+    cx: &mut gpui_kit::AsyncApp,
+) {
+    let Some(main) = main.upgrade() else { return };
+    let signature = Some(playback.state_signature());
+    PANEL_VIEWS.with(|views| {
+        for panel in views.borrow().values().filter_map(|weak| weak.upgrade()) {
+            let _ = panel.update(cx, |view, cx| {
+                let source = main.read(cx);
+                if view.last_state_sig != signature && source.last_state_sig == signature
+                    && !view.audio.is_dragging_or_pending()
+                {
+                    view.apply_snapshot(source.snapshot.clone(), cx);
+                }
+                view.apply_playback(playback, cx);
+            });
+        }
+    });
+}
+
+/// Tool windows share the main workspace's polling loop.
 fn open_panel_window(
     cx: &mut App,
     bridge: Bridge,
@@ -11726,6 +11797,19 @@ fn main() -> Result<()> {
         endpoint.context("missing --bridge endpoint; launch this prototype from Neo Aegisub")?;
     let token = token.context("missing --token; launch this prototype from Neo Aegisub")?;
     run(endpoint, token)
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_refreshes_schedule_one_follow_up() {
+    let mut refresh = RefreshState::default();
+    assert!(refresh.request());
+    assert!(!refresh.request());
+    assert!(!refresh.request());
+    assert!(refresh.finish());
+    assert!(refresh.request());
+    assert!(!refresh.finish());
+    assert!(refresh.request());
 }
 
 #[cfg(test)]

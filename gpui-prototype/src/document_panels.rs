@@ -274,7 +274,6 @@ impl Form {
 
 pub struct DocumentPanels {
     pub details: DocumentDetails,
-    pub loading: bool,
     pub style: String,
     pub style_form: Form,
     pub script_form: Form,
@@ -300,7 +299,6 @@ impl DocumentPanels {
     pub fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
             details: DocumentDetails::default(),
-            loading: false,
             style: String::new(),
             style_form: Form::new(STYLE_FIELDS, true, window, cx),
             script_form: Form::new(SCRIPT_FIELDS, false, window, cx),
