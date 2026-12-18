@@ -1,4 +1,9 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::{Duration, Instant}};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::assets::IconName;
@@ -7,6 +12,7 @@ use gpui_kit::component::Sizable;
 use gpui_kit::component::{
     Icon, StyledExt, Theme,
     button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
 };
 use gpui_kit::{
@@ -54,6 +60,8 @@ pub struct AudioState {
     pub auto_focus: bool,
     #[serde(default)]
     pub cursor_time: bool,
+    #[serde(default)]
+    pub subtitle_text: bool,
     #[serde(default)]
     pub boundary_width: i64,
     #[serde(default)]
@@ -279,13 +287,23 @@ struct PlaybackClock {
 
 impl PlaybackClock {
     fn new(now: Instant) -> Self {
-        Self { epoch: 0, position: 0, duration: 0, rate: 1., playing: false, anchored: now }
+        Self {
+            epoch: 0,
+            position: 0,
+            duration: 0,
+            rate: 1.,
+            playing: false,
+            anchored: now,
+        }
     }
 
     fn sync(&mut self, state: &AudioState, now: Instant) {
         let playing = state.loaded && state.playing;
-        if self.epoch != state.epoch || self.playing != playing
-            || self.position != state.position || self.rate != state.rate {
+        if self.epoch != state.epoch
+            || self.playing != playing
+            || self.position != state.position
+            || self.rate != state.rate
+        {
             self.anchored = now;
         }
         self.epoch = state.epoch;
@@ -297,10 +315,18 @@ impl PlaybackClock {
 
     fn position_at(&self, now: Instant) -> i64 {
         let elapsed = if self.playing {
-            (now.saturating_duration_since(self.anchored).min(Duration::from_millis(250))
-                .as_secs_f64() * self.rate * 1000.).round() as i64
-        } else { 0 };
-        self.position.saturating_add(elapsed).clamp(0, self.duration.max(0))
+            (now.saturating_duration_since(self.anchored)
+                .min(Duration::from_millis(250))
+                .as_secs_f64()
+                * self.rate
+                * 1000.)
+                .round() as i64
+        } else {
+            0
+        };
+        self.position
+            .saturating_add(elapsed)
+            .clamp(0, self.duration.max(0))
     }
 }
 
@@ -437,6 +463,7 @@ pub struct AudioCursor {
     dragging: bool,
     hover_x: Option<Pixels>,
     cursor_time: bool,
+    subtitle: Option<(gpui_kit::SharedString, gpui_kit::SharedString)>,
 }
 
 impl Render for AudioCursor {
@@ -581,6 +608,42 @@ impl Render for AudioCursor {
         )
         .absolute()
         .inset_0();
+        let subtitle = self.subtitle.as_ref().and_then(|(label, text)| {
+            let (start, end) = selection?;
+            let region = *self.bounds.borrow();
+            let width = f32::from(region.size.width);
+            let x = |ms: i64| (ms - view_start) as f32 / span as f32 * width;
+            let left = (x(start) + 8.).max(0.);
+            let right = (x(end) - 8.).min(width);
+            if right - left < 22. || region.size.height < px(20.) {
+                return None;
+            }
+            Some(
+                div()
+                    .absolute()
+                    .top(region.top() + px(3.))
+                    .left(region.left() + px(left))
+                    .max_w(px(right - left))
+                    .h_flex()
+                    .gap_1()
+                    .px_1()
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(0xffffff))
+                    .bg(gpui_kit::rgba(0x101519cc))
+                    .rounded(px(3.))
+                    .children((!label.is_empty()).then(|| {
+                        div()
+                            .max_w(px((right - left - 8.) * 0.45))
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(0xaed5ff))
+                            .child(label.clone())
+                    }))
+                    .child(div().min_w_0().truncate().child(text.clone())),
+            )
+        });
         let time_badge = if self.loaded && !self.dragging && self.cursor_time {
             self.hover_x.and_then(|hover_x| {
                 let region = *self.bounds.borrow();
@@ -596,10 +659,16 @@ impl Render for AudioCursor {
                 Some(
                     div()
                         .absolute()
-                        .top(region.top() + px(2.))
+                        .top(if subtitle.is_some() && region.size.height >= px(40.) {
+                            region.bottom() - px(19.)
+                        } else {
+                            region.top() + px(2.)
+                        })
                         .left(
                             region.left()
-                                + px((x - label_width / 2.).clamp(0., (width - label_width).max(0.))),
+                                + px(
+                                    (x - label_width / 2.).clamp(0., (width - label_width).max(0.))
+                                ),
                         )
                         .w(px(label_width))
                         .text_center()
@@ -619,12 +688,36 @@ impl Render for AudioCursor {
             .absolute()
             .inset_0()
             .child(overlay_canvas)
+            .children(subtitle)
             .children(time_badge)
             .into_any_element()
     }
 }
 
+const DEFAULT_SPAN: i64 = 12_000;
+const ZOOM_STEP: f64 = 1.05;
+
+fn zoom_label(span: i64) -> String {
+    let percent = DEFAULT_SPAN as f64 * 100. / span as f64;
+    let digits = if percent < 10. { 2 } else { 1 };
+    let text = format!("{percent:.digits$}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn zoom_span(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let percent = text
+        .strip_suffix('%')
+        .unwrap_or(text)
+        .trim()
+        .parse::<f64>()
+        .ok()?;
+    (percent.is_finite() && percent > 0.)
+        .then(|| (DEFAULT_SPAN as f64 * 100. / percent).round() as i64)
+}
+
 pub struct AudioPanel {
+    zoom_editor: Option<(Entity<InputState>, gpui_kit::Subscription)>,
     pub mode: &'static str,
     pub view_start: i64,
     pub span: i64,
@@ -668,7 +761,8 @@ impl AudioPanel {
         Self {
             mode: "waveform",
             view_start: 0,
-            span: 12000,
+            span: DEFAULT_SPAN,
+            zoom_editor: None,
             gain: 800,
             tiles: Vec::new(),
             tile_inflight: Vec::new(),
@@ -713,6 +807,7 @@ impl AudioPanel {
             dragging: false,
             hover_x: None,
             cursor_time: false,
+            subtitle: None,
         }));
         panel
     }
@@ -833,12 +928,14 @@ impl AudioPanel {
     fn sync_overlay(
         &self,
         state: &AudioState,
+        subtitle: Option<(&str, &str)>,
         appearance: &crate::Appearance,
         cx: &mut Context<Workspace>,
     ) {
         if let Some(cursor) = &self.cursor {
             cursor.update(cx, |cursor, cx| {
-                let ink = appearance.color("Colour/Audio Display/Play Cursor", rgb(0xffffff).into());
+                let ink =
+                    appearance.color("Colour/Audio Display/Play Cursor", rgb(0xffffff).into());
                 let start_color = appearance.color(
                     "Colour/Audio Display/Line boundary Start",
                     rgb(0x7ec2ff).into(),
@@ -853,6 +950,15 @@ impl AudioPanel {
                 } else {
                     None
                 };
+                let text_changed = cursor
+                    .subtitle
+                    .as_ref()
+                    .map(|(label, text)| (&**label, &**text))
+                    != subtitle;
+                if text_changed {
+                    cursor.subtitle = subtitle
+                        .map(|(label, text)| (label.to_owned().into(), text.to_owned().into()));
+                }
                 if cursor.view_start != self.view_start
                     || cursor.span != self.span
                     || cursor.loaded != state.loaded
@@ -863,6 +969,7 @@ impl AudioPanel {
                     || (cursor.boundary_width - boundary_width).abs() > f32::EPSILON
                     || cursor.selection != selection
                     || cursor.cursor_time != state.cursor_time
+                    || text_changed
                 {
                     cursor.view_start = self.view_start;
                     cursor.span = self.span;
@@ -941,9 +1048,10 @@ impl AudioPanel {
     }
 
     pub fn needs_tile(&self, key: &TileKey, decoded_samples: i64) -> bool {
-        self.tiles.iter().find(|tile| tile.key == *key).is_none_or(|tile| {
-            tile.decode_until > 0 && decoded_samples >= tile.decode_until
-        })
+        self.tiles
+            .iter()
+            .find(|tile| tile.key == *key)
+            .is_none_or(|tile| tile.decode_until > 0 && decoded_samples >= tile.decode_until)
     }
 
     /// Keeps a freshly rendered slice and, once the cache is over its limit,
@@ -964,7 +1072,12 @@ impl AudioPanel {
             cx.drop_image(old, None);
             return;
         }
-        self.tiles.push(AudioTile { key, image, start, decode_until });
+        self.tiles.push(AudioTile {
+            key,
+            image,
+            start,
+            decode_until,
+        });
         let center = self.view_start + self.span / 2;
         while self.tiles.len() > TILE_CACHE_LIMIT {
             let worst = self
@@ -1017,6 +1130,11 @@ impl AudioPanel {
         self.span = span;
     }
 
+    fn zoom_steps(&mut self, steps: f64, fraction: f64, duration: i64) {
+        let span = (self.span as f64 * ZOOM_STEP.powf(-steps)).round() as i64;
+        self.zoom_at(span, fraction, duration);
+    }
+
     fn scroll_wheel(
         &mut self,
         delta: gpui_kit::ScrollDelta,
@@ -1031,8 +1149,9 @@ impl AudioPanel {
         if !control {
             // Horizontal gestures never zoom, matching the native audio display.
             if x.abs() <= y.abs() {
-                let span = (self.span as f64 * 1.25_f64.powf(-f64::from(y) / 40.)).round() as i64;
-                self.zoom_at(span, fraction, duration);
+                // Windows multiplies each notch by the system scroll line count.
+                let steps = (f64::from(y) / 40.).clamp(-1., 1.);
+                self.zoom_steps(steps, fraction, duration);
             }
         } else {
             let delta = if x.abs() > y.abs() { x } else { y };
@@ -1040,6 +1159,22 @@ impl AudioPanel {
             let shift = (f64::from(delta) / f64::from(width) * self.span as f64).round() as i64;
             self.view_start = (self.view_start - shift).clamp(0, (duration - self.span).max(0));
         }
+    }
+
+    pub(super) fn follow_selection(&mut self, state: &AudioState) {
+        if !state.loaded || !state.autoscroll {
+            return;
+        }
+        let margin = self.span / 20;
+        // For cues wider than the viewport, keep the start boundary accessible.
+        let visible_length = (state.end - state.start).clamp(0, self.span - 2 * margin);
+        if state.start >= self.view_start
+            && state.start + visible_length <= self.view_start + self.span - margin
+        {
+            return;
+        }
+        self.view_start = (state.start - (self.span - visible_length) / 2)
+            .clamp(0, (state.duration - self.span).max(0));
     }
 
     pub fn follow_playback(&mut self, state: &AudioState) -> bool {
@@ -1053,7 +1188,9 @@ impl AudioPanel {
         } else if state.position > start + self.span - edge {
             self.view_start = state.position - self.span + edge;
         }
-        self.view_start = self.view_start.clamp(0, (state.duration - self.span).max(0));
+        self.view_start = self
+            .view_start
+            .clamp(0, (state.duration - self.span).max(0));
         self.view_start != start
     }
 
@@ -1071,6 +1208,60 @@ impl AudioPanel {
         };
         self.view_start =
             (drag.origin_start + delta.round() as i64).clamp(0, (duration - self.span).max(0));
+    }
+
+    fn zoom_control(&self, loaded: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+        let slot = div().w(px(72.)).flex_shrink_0();
+        if let Some((input, _)) = &self.zoom_editor {
+            return slot.child(
+                div()
+                    .id("audio-zoom-edit")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(input).small().aria_label("波形时间轴缩放百分比")),
+            );
+        }
+        slot.child(
+            Button::new("audio-zoom-percent")
+                .small()
+                .w_full()
+                .label(format!("{}%", zoom_label(self.span)))
+                .tooltip("点击输入时间轴缩放比例（2%–4800%），100% 显示 12 秒")
+                .disabled(!loaded)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    let initial = zoom_label(view.audio.span);
+                    let input =
+                        cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
+                    let events = cx.subscribe_in(
+                        &input,
+                        window,
+                        move |view, input, event: &InputEvent, window, cx| {
+                            if !matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                                return;
+                            }
+                            let text = input.read(cx).value();
+                            view.audio.zoom_editor = None;
+                            if matches!(event, InputEvent::PressEnter { .. }) {
+                                view.claim_key_focus(crate::KeyFocus::Audio, window, cx);
+                            }
+                            if view.snapshot.audio.loaded
+                                && text.as_ref() != initial
+                                && let Some(span) = zoom_span(&text)
+                            {
+                                view.audio.zoom_at(span, 0.5, view.snapshot.audio.duration);
+                                view.audio.sync_viewport(cx);
+                                view.refresh_audio(cx);
+                            }
+                            cx.notify();
+                        },
+                    );
+                    input.update(cx, |state, cx| {
+                        state.focus(window, cx);
+                        state.select_all(window, cx);
+                    });
+                    view.audio.zoom_editor = Some((input, events));
+                    cx.notify();
+                })),
+        )
     }
 
     pub fn render_compact(
@@ -1192,10 +1383,7 @@ impl AudioPanel {
                 !state.loaded,
             )
             .on_click(cx.listener(|view, _, _, cx| {
-                view.invoke(
-                    json!({"op":"command", "name":"audio/karaoke"}),
-                    cx,
-                )
+                view.invoke(json!({"op":"command", "name":"audio/karaoke"}), cx)
             })),
             "卡拉 OK 模式：按音节切分时间",
         ));
@@ -1310,7 +1498,17 @@ impl AudioPanel {
                 .size_full(),
             );
         let width = f32::from(self.bounds.borrow().size.width).max(1.);
-        self.sync_overlay(state, appearance, cx);
+        let on_track = state.loaded && state.subtitle_text;
+        let label = line
+            .map(|line| match (line.style.trim(), line.actor.trim()) {
+                (name, "") | ("", name) => name.to_owned(),
+                (style, actor) => format!("{style} / {actor}"),
+            })
+            .unwrap_or_default();
+        let subtitle = line
+            .filter(|_| on_track)
+            .map(|line| (label.as_str(), line.text.as_str()));
+        self.sync_overlay(state, subtitle, appearance, cx);
         // The container's measured height is what the host was asked to render
         // for, so slices are matched against it rather than against the height
         // the layout requested: flex compression can make the two differ, and
@@ -1452,7 +1650,7 @@ impl AudioPanel {
         // dragging boundaries never invalidates `Workspace::render`.
         let graph = graph
             .on_scroll_wheel(
-                cx.listener(|view, event: &gpui_kit::ScrollWheelEvent, _, cx| {
+                cx.listener(|view, event: &gpui_kit::ScrollWheelEvent, window, cx| {
                     if !view.snapshot.audio.loaded || view.audio.pointer_down {
                         return;
                     }
@@ -1460,6 +1658,10 @@ impl AudioPanel {
                     let fraction = (f64::from(f32::from(event.position.x - bounds.left()))
                         / f64::from(f32::from(bounds.size.width).max(1.)))
                     .clamp(0., 1.);
+                    if view.audio.zoom_editor.is_some() {
+                        view.audio.zoom_editor = None;
+                        view.claim_key_focus(crate::KeyFocus::Audio, window, cx);
+                    }
                     view.audio.scroll_wheel(
                         event.delta,
                         event.modifiers.control,
@@ -1624,7 +1826,11 @@ impl AudioPanel {
                     .text_color(p.muted_foreground)
                     .child(Icon::new(IconName::Volume2).size(px(15.)))
                     .child(format!("{}%", state.volume)),
-                if state.linked { "播放音量：跟随波形增益" } else { "播放音量" },
+                if state.linked {
+                    "播放音量：跟随波形增益"
+                } else {
+                    "播放音量"
+                },
             ))
             .child(
                 Button::new("audio-volume-up")
@@ -1651,7 +1857,11 @@ impl AudioPanel {
                     .small()
                     .w(px(32.))
                     .h(px(28.))
-                    .icon(if state.linked { IconName::Link } else { IconName::Unlink })
+                    .icon(if state.linked {
+                        IconName::Link
+                    } else {
+                        IconName::Unlink
+                    })
                     .accessibility_label("音量与波形增益联动")
                     .tooltip("音量与波形增益联动：开启后播放音量跟随增益，关闭后可独立调节")
                     .outline()
@@ -1659,7 +1869,10 @@ impl AudioPanel {
                     .toggled(state.linked)
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.invoke(json!({"op":"command", "name":"audio/opt/vertical_link"}), cx);
+                        view.invoke(
+                            json!({"op":"command", "name":"audio/opt/vertical_link"}),
+                            cx,
+                        );
                     })),
             );
         let mut karaoke = div().v_flex().gap_2().flex_shrink_0();
@@ -1780,11 +1993,7 @@ impl AudioPanel {
         };
         let palette = crate::workspace_theme::Palette::current(cx);
         let mut cue = div().h_flex().items_center().gap_2().flex_1().min_w_0();
-        if let Some(line) = line {
-            let label = match (line.style.trim(), line.actor.trim()) {
-                (name, "") | ("", name) => name.to_owned(),
-                (style, actor) => format!("{style} / {actor}"),
-            };
+        if let Some(line) = line.filter(|_| !on_track) {
             if !label.is_empty() {
                 cue = cue.child(
                     div()
@@ -2124,7 +2333,10 @@ impl AudioPanel {
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let gain = (view.snapshot.audio.gain / 2).max(10);
-                        view.audio_action_fast(json!({"op":"audio_action", "action":"gain", "value":gain}), cx);
+                        view.audio_action_fast(
+                            json!({"op":"audio_action", "action":"gain", "value":gain}),
+                            cx,
+                        );
                     })),
             )
             .child(crate::page::with_tooltip(
@@ -2154,7 +2366,10 @@ impl AudioPanel {
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let gain = (view.snapshot.audio.gain * 2).min(1000);
-                        view.audio_action_fast(json!({"op":"audio_action", "action":"gain", "value":gain}), cx);
+                        view.audio_action_fast(
+                            json!({"op":"audio_action", "action":"gain", "value":gain}),
+                            cx,
+                        );
                     })),
             )
             .child(
@@ -2172,6 +2387,7 @@ impl AudioPanel {
                         view.audio.span = (view.snapshot.audio.end - view.snapshot.audio.start
                             + 2000)
                             .clamp(1000, 600000);
+                        view.audio.sync_viewport(cx);
                         view.refresh_audio(cx);
                         cx.notify();
                     })),
@@ -2188,11 +2404,13 @@ impl AudioPanel {
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.audio
-                            .zoom_at(view.audio.span * 2, 0.5, view.snapshot.audio.duration);
+                            .zoom_steps(-1., 0.5, view.snapshot.audio.duration);
+                        view.audio.sync_viewport(cx);
                         view.refresh_audio(cx);
                         cx.notify();
                     })),
             )
+            .child(self.zoom_control(state.loaded, cx))
             .child(
                 Button::new("audio-zoom-in")
                     .child(Icon::new(IconName::ZoomIn).size(px(15.)))
@@ -2204,8 +2422,8 @@ impl AudioPanel {
                     .tooltip("放大波形时间轴")
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
-                        view.audio
-                            .zoom_at(view.audio.span / 2, 0.5, view.snapshot.audio.duration);
+                        view.audio.zoom_steps(1., 0.5, view.snapshot.audio.duration);
+                        view.audio.sync_viewport(cx);
                         view.refresh_audio(cx);
                         cx.notify();
                     })),
@@ -2348,19 +2566,40 @@ mod tests {
     fn playback_clock_interpolates_repeated_samples_and_bounds_bridge_stalls() {
         let now = Instant::now();
         let mut clock = PlaybackClock::new(now);
-        let state = AudioState { loaded: true, playing: true, epoch: 1,
-            position: 1000, duration: 2000, rate: 1., ..Default::default() };
+        let state = AudioState {
+            loaded: true,
+            playing: true,
+            epoch: 1,
+            position: 1000,
+            duration: 2000,
+            rate: 1.,
+            ..Default::default()
+        };
         clock.sync(&state, now);
         assert_eq!(clock.position_at(now + Duration::from_millis(16)), 1016);
         clock.sync(&state, now + Duration::from_millis(20));
         assert_eq!(clock.position_at(now + Duration::from_millis(40)), 1040);
         assert_eq!(clock.position_at(now + Duration::from_secs(1)), 1250);
         for rate in [0.5, 2.] {
-            clock.sync(&AudioState { rate, ..state.clone() }, now);
-            assert_eq!(clock.position_at(now + Duration::from_millis(40)),
-                1000 + (40. * rate) as i64);
+            clock.sync(
+                &AudioState {
+                    rate,
+                    ..state.clone()
+                },
+                now,
+            );
+            assert_eq!(
+                clock.position_at(now + Duration::from_millis(40)),
+                1000 + (40. * rate) as i64
+            );
         }
-        clock.sync(&AudioState { position: 1990, ..state }, now);
+        clock.sync(
+            &AudioState {
+                position: 1990,
+                ..state
+            },
+            now,
+        );
         assert_eq!(clock.position_at(now + Duration::from_millis(40)), 2000);
     }
 
@@ -2369,8 +2608,15 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_millis(50);
         let mut clock = PlaybackClock::new(now);
-        let mut state = AudioState { loaded: true, playing: true, epoch: 1,
-            position: 1000, duration: 5000, rate: 1., ..Default::default() };
+        let mut state = AudioState {
+            loaded: true,
+            playing: true,
+            epoch: 1,
+            position: 1000,
+            duration: 5000,
+            rate: 1.,
+            ..Default::default()
+        };
         clock.sync(&state, now);
         state.position = 500;
         clock.sync(&state, later);
@@ -2405,11 +2651,38 @@ mod tests {
         panel.scroll_wheel(ScrollDelta::Lines(point(1., 0.)), false, 0.5, 60000);
         assert_eq!((panel.view_start, panel.span), (1680, 12000));
         panel.scroll_wheel(ScrollDelta::Lines(point(0., 1.)), false, 0.5, 60000);
-        assert_eq!((panel.view_start, panel.span), (2880, 9600));
+        assert_eq!(panel.view_start + panel.span / 2, 7680);
+        assert!((11400..12000).contains(&panel.span));
         panel.scroll_wheel(ScrollDelta::Lines(point(1000., 0.)), true, 0.5, 60000);
         assert_eq!(panel.view_start, 0);
         panel.scroll_wheel(ScrollDelta::Lines(point(-1000., 0.)), true, 0.5, 60000);
-        assert_eq!(panel.view_start, 50400);
+        assert_eq!(panel.view_start + panel.span, 60000);
+    }
+
+    #[test]
+    fn selection_follow_waits_for_the_edge_and_leaves_room_for_more_cues() {
+        let mut panel = AudioPanel::new();
+        panel.span = 12000;
+        panel.view_start = 10000;
+        let mut select = |start, end, autoscroll| {
+            panel.follow_selection(&AudioState {
+                loaded: true,
+                duration: 60000,
+                start,
+                end,
+                autoscroll,
+                ..Default::default()
+            });
+            panel.view_start
+        };
+        assert_eq!(select(13000, 15500, true), 10000);
+        assert_eq!(select(18000, 21400, true), 10000);
+        assert_eq!(select(20000, 22000, true), 15000);
+        assert_eq!(select(22000, 24000, true), 15000);
+        assert_eq!(select(1000, 2000, false), 15000);
+        assert_eq!(select(1000, 2000, true), 0);
+        assert_eq!(select(31000, 51000, true), 30400);
+        assert_eq!(select(57500, 59900, true), 48000);
     }
 
     #[test]
@@ -2442,6 +2715,30 @@ mod tests {
         assert_eq!(panel.view_start, 48000);
     }
 
+    #[test]
+    fn multi_line_wheel_keeps_pointer_and_reverses_in_one_step() {
+        use gpui_kit::{ScrollDelta, point};
+        let mut panel = AudioPanel::new();
+        panel.view_start = 6000;
+        for lines in [1., 3., 120.] {
+            panel.scroll_wheel(ScrollDelta::Lines(point(0., lines)), false, 0.75, 60000);
+            assert_eq!(super::zoom_label(panel.span), "105");
+            assert!((panel.view_start + panel.span * 3 / 4 - 15000).abs() <= 1);
+            panel.scroll_wheel(ScrollDelta::Lines(point(0., -lines)), false, 0.75, 60000);
+            assert_eq!((panel.view_start, panel.span), (6000, 12000));
+        }
+    }
+
+    #[test]
+    fn typed_zoom_converts_percent_to_visible_time() {
+        for (label, span) in [("2", 600000), ("62.5", 19200), ("200", 6000), ("4800", 250)] {
+            assert_eq!(super::zoom_span(&format!(" {label}% ")), Some(span));
+            assert_eq!(super::zoom_label(span), label);
+        }
+        for bad in ["", "0", "-1", "NaN", "inf", "12%%"] {
+            assert_eq!(super::zoom_span(bad), None);
+        }
+    }
     #[test]
     fn zoom_preserves_time_under_pointer() {
         let mut panel = AudioPanel::new();
@@ -2640,30 +2937,58 @@ mod tests {
             snap_inverted: false,
         };
         // Right-click moves end boundary immediately and swaps if before start.
-        let (drag, preview) =
-            OptimisticDrag::begin(down(2500, true, false), 1000, 3000, 100, 10_000, true, false)
-                .unwrap();
+        let (drag, preview) = OptimisticDrag::begin(
+            down(2500, true, false),
+            1000,
+            3000,
+            100,
+            10_000,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(preview, (1000, 2500));
         assert_eq!(drag.moved(500), (500, 1000));
 
         // Left-click far from both markers jumps start, then fresh range when drag_timing=true.
-        let (drag, preview) =
-            OptimisticDrag::begin(down(500, false, false), 1000, 3000, 100, 10_000, true, false)
-                .unwrap();
+        let (drag, preview) = OptimisticDrag::begin(
+            down(500, false, false),
+            1000,
+            3000,
+            100,
+            10_000,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(preview, (500, 3000));
         assert_eq!(drag.moved(1800), (500, 1800));
 
         // Same click with drag_timing=false keeps end anchored during drag.
-        let (drag, preview) =
-            OptimisticDrag::begin(down(500, false, false), 1000, 3000, 100, 10_000, false, false)
-                .unwrap();
+        let (drag, preview) = OptimisticDrag::begin(
+            down(500, false, false),
+            1000,
+            3000,
+            100,
+            10_000,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(preview, (500, 3000));
         assert_eq!(drag.moved(1800), (1800, 3000));
 
         // Left-click within sensitivity of right marker grabs it without jumping on down.
-        let (drag, preview) =
-            OptimisticDrag::begin(down(2960, false, false), 1000, 3000, 100, 10_000, true, false)
-                .unwrap();
+        let (drag, preview) = OptimisticDrag::begin(
+            down(2960, false, false),
+            1000,
+            3000,
+            100,
+            10_000,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(preview, (1000, 3000));
         assert_eq!(drag.moved(3400), (1000, 3400));
 
@@ -2677,8 +3002,16 @@ mod tests {
 
         // Karaoke mode defers boundary preview to host syllable dividers.
         assert!(
-            OptimisticDrag::begin(down(1500, false, false), 1000, 3000, 100, 10_000, true, true)
-                .is_none()
+            OptimisticDrag::begin(
+                down(1500, false, false),
+                1000,
+                3000,
+                100,
+                10_000,
+                true,
+                true
+            )
+            .is_none()
         );
     }
 

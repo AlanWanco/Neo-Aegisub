@@ -150,7 +150,12 @@ impl Workspace {
         if self.properties_more { 95. } else { 56. }
     }
 
-    fn render_properties(&self, rail: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_properties(
+        &self,
+        rail: Option<f32>,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = Palette::current(cx);
         // Inline label + field. The label above each box cost a full text line
         // per row, which is what made this panel four rows tall.
@@ -281,13 +286,14 @@ impl Workspace {
                     // the fight with the editor and the list.
                     .flex_none()
                     .min_h(px(self.properties_height()))
-                    // The properties strip reads as a band across the editor, not
-                    // as a card of its own, so it keeps square corners.
-                    .rounded(px(0.))
-                    .border_1()
                     .border_color(p.border)
-                    .bg(p.surface)
-                    .shadow(crate::page::card_shadow(Theme::global(cx).is_dark()))
+                    .when(split, |panel| panel.border_t_1())
+                    .when(!split, |panel| {
+                        panel
+                            .border_1()
+                            .bg(p.surface)
+                            .shadow(crate::page::card_shadow(Theme::global(cx).is_dark()))
+                    })
                     .p_2()
                     .gap(px(7.))
             })
@@ -743,13 +749,14 @@ impl Workspace {
             );
         }
         let row_count = indices.as_ref().map_or(lines.len(), |rows| rows.len());
+        let split = editor_split.is_some();
         let properties_rail =
-            rail.map(|width| self.render_properties(Some(width), cx).into_any_element());
+            rail.map(|width| self.render_properties(Some(width), split, cx).into_any_element());
         // Without the side rail the inspector stacks under the editor, and the
         // style/role/layer/effect row moves back into it.
         let stacked_properties = rail
             .is_none()
-            .then(|| self.render_properties(None, cx).into_any_element());
+            .then(|| self.render_properties(None, split, cx).into_any_element());
         let rail_handle = rail.map(|rail_width| {
             div()
                 .id("properties-rail-resize-handle")
@@ -962,10 +969,14 @@ impl Workspace {
             .min_w_0()
             .when(rail.is_some(), |section| section.h_flex().items_stretch())
             .when(rail.is_none(), |section| section.v_flex())
-            .rounded_t(px(crate::workspace_theme::RADIUS_LG - 1.))
-            .bg(p.surface)
-            .border_b_1()
-            .border_color(border)
+            // In split view the outer card paints the entire editor surface.
+            .when(!split, |section| {
+                section
+                    .rounded_t(px(crate::workspace_theme::RADIUS_LG - 1.))
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(border)
+            })
             .child(editor_content)
             .children(rail_handle)
             .children(properties_rail)

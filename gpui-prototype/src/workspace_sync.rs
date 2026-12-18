@@ -59,9 +59,10 @@ impl Workspace {
             self.audio.tile_inflight.clear();
         }
         self.audio.gain = snapshot.audio.gain;
-        if snapshot.audio.epoch != self.snapshot.audio.epoch
-            || snapshot.audio.loaded != self.snapshot.audio.loaded
-        {
+        let audio_changed = snapshot.audio.epoch != self.snapshot.audio.epoch
+            || snapshot.audio.loaded != self.snapshot.audio.loaded;
+        if audio_changed {
+            self.audio.view_start = 0;
             self.clear_audio_image(cx);
             self.audio.tile_inflight.clear();
             self.audio.clear_drag_state(cx);
@@ -69,10 +70,8 @@ impl Workspace {
         let active_exists = snapshot.lines.iter().any(|line| line.id == snapshot.active);
         let selected = if active_exists { snapshot.active } else { -1 };
         let active_changed = selected != self.selected_line;
-        if snapshot.audio.autoscroll
-            && (active_changed || snapshot.audio.epoch != self.snapshot.audio.epoch)
-        {
-            self.audio.view_start = (snapshot.audio.start - 1000).max(0);
+        if active_changed || audio_changed {
+            self.audio.follow_selection(&snapshot.audio);
         }
         if snapshot.audio.spectrum != self.snapshot.audio.spectrum {
             self.audio.mode = if snapshot.audio.spectrum {

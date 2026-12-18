@@ -127,10 +127,11 @@ std::string Spelling::Request(json::Object const& request) {
 		json::Object result;
 		result["ok"] = true;
 		if (static_cast<json::Boolean const&>(request.at("highlight"))) {
-			if (!impl->checker) impl->checker = SpellCheckerFactory::GetSpellChecker();
+			bool const spelling = OPT_GET("Tool/Spell Checker/Inline")->GetBool();
+			if (spelling && !impl->checker) impl->checker = SpellCheckerFactory::GetSpellChecker();
 			json::Array spans;
 			size_t offset = 0;
-			for (auto span : agi::ass::SyntaxHighlight(text, tokens, impl->checker.get())) {
+			for (auto span : agi::ass::SyntaxHighlight(text, tokens, spelling ? impl->checker.get() : nullptr)) {
 				if (span.type != agi::ass::SyntaxStyle::NORMAL) {
 					json::Array item;
 					item.emplace_back(static_cast<int64_t>(offset));

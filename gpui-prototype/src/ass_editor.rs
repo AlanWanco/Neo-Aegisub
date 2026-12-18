@@ -17,6 +17,7 @@ pub(super) struct AssEditor {
     cursor: Option<usize>,
     template: bool,
     syntax: bool,
+    inline_spelling: bool,
     generation: u64,
     styled: bool,
     invalidated: bool,
@@ -46,6 +47,7 @@ impl AssEditor {
             cursor: None,
             template: false,
             syntax: false,
+            inline_spelling: false,
             generation: 0,
             styled: false,
             tip: None,
@@ -157,6 +159,7 @@ impl Workspace {
             || ass.text != *editor.text()
             || ass.template != template
             || ass.syntax != prefs.syntax
+            || ass.inline_spelling != prefs.inline_spelling
             || ass.dark != dark
             || ass.colors != prefs.colors
             || ass.underline != prefs.underline_endpoints;
@@ -167,19 +170,20 @@ impl Workspace {
             ass.invalidated = false;
             ass.text = editor.text().clone();
             ass.syntax = prefs.syntax;
+            ass.inline_spelling = prefs.inline_spelling;
             ass.template = template;
             ass.dark = dark;
             ass.colors.clone_from(&prefs.colors);
             ass.underline = prefs.underline_endpoints;
             ass.styled = false;
-            if !ass.syntax || ass.text.len() == 0 {
+            if !(ass.syntax || ass.inline_spelling) || ass.text.len() == 0 {
                 ass.decorations.set(vec![], cx);
             }
         }
         ass.cursor = cursor;
         ass.generation += 1;
         let generation = ass.generation;
-        let highlight = ass.syntax && !ass.styled;
+        let highlight = (ass.syntax || ass.inline_spelling) && !ass.styled;
         if changed || cursor.is_none() {
             ass.tip = None;
         }
@@ -200,7 +204,10 @@ impl Workspace {
                 match result {
                     Ok(reply) => {
                         if let Some(spans) = reply.spans {
-                            let styles = spans.into_iter().map(|(start, end, kind)| TextDecoration::new(start..end, ass.style(kind))).collect();
+                            let styles = spans.into_iter()
+                                .filter(|&(_, _, kind)| ass.syntax || kind == 32)
+                                .map(|(start, end, kind)| TextDecoration::new(start..end, ass.style(kind)))
+                                .collect();
                             ass.decorations.set(styles, cx);
                             ass.styled = true;
                         }

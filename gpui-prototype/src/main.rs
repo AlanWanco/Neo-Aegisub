@@ -399,6 +399,8 @@ struct Appearance {
     #[serde(default)]
     syntax: bool,
     #[serde(default)]
+    inline_spelling: bool,
+    #[serde(default)]
     call_tips: bool,
     #[serde(default)]
     underline_endpoints: bool,

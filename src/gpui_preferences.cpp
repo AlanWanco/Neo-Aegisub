@@ -227,6 +227,7 @@ std::string Appearance() {
 	result["underline_endpoints"] = OPT_GET("Colour/Subtitle/Syntax/Underline/Drawing Endpoint")->GetBool();
 	result["soft_line_break"] = OPT_GET("Subtitle/Edit Box/Soft Line Break")->GetBool();
 	result["syntax"] = OPT_GET("Subtitle/Highlight/Syntax")->GetBool();
+	result["inline_spelling"] = OPT_GET("Tool/Spell Checker/Inline")->GetBool();
 	result["call_tips"] = OPT_GET("App/Call Tips")->GetBool();
 	result["highlight_visible"] = OPT_GET("Subtitle/Grid/Highlight Subtitles in Frame")->GetBool();
 	result["focus_grid"] = OPT_GET("Subtitle/Grid/Focus Allow")->GetBool();
@@ -379,10 +380,12 @@ std::string Preferences(json::Object const& request) {
 		static const std::set<std::string_view> live_gpui = {
 			"App/Theme", "App/Show Toolbar", "Subtitle/Grid/Font Face", "Subtitle/Grid/Font Size",
 			"Subtitle/Edit Box/Font Face", "Subtitle/Edit Box/Font Size", "Subtitle/Edit Box/Soft Line Break",
+			"Tool/Spell Checker/Inline",
 			"Subtitle/Grid/Focus Allow", "Subtitle/Grid/Highlight Subtitles in Frame",
 			"Audio/Snap/Distance", "Audio/Start Drag Sensitivity",
 			"Audio/Lock Scroll on Cursor", "Audio/Auto/Focus",
 			"Audio/Display/Draw/Cursor Time", "Audio/Line Boundaries Thickness",
+			"Audio/Display/Draw/Subtitle Text",
 			"Audio/Display/Draw/Seconds", "Audio/Display/Draw/Video Position",
 			"Audio/Display/Draw/Keyframes in Dialogue Mode", "Audio/Display/Draw/Keyframes in Karaoke Mode",
 			"Colour/Audio Display/Seconds Line",

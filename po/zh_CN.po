@@ -5983,6 +5983,10 @@ msgstr "卡拉OK模式下显示关键帧"
 msgid "Cursor time"
 msgstr "显示光标所指的时间"
 
+#: ../src/gpui_preferences_fields.inc:46
+msgid "Show current subtitle on the waveform"
+msgstr "在波形上显示当前字幕（样式、角色和正文）"
+
 #: ../src/preferences.cpp:194
 msgid "Video position"
 msgstr "显示视频位置"
@@ -6159,6 +6163,10 @@ msgstr "Shift+Enter 改为键入 \\n"
 #: ../src/preferences.cpp:280
 msgid "Enable syntax highlighting"
 msgstr "启用语法高亮"
+
+#: ../src/gpui_preferences_fields.inc:78
+msgid "Check spelling while typing subtitles"
+msgstr "编辑字幕时实时检查拼写"
 
 #: ../src/preferences.cpp:281
 msgid "Dictionaries path"
