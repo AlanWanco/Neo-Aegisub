@@ -5,6 +5,7 @@
     windows_subsystem = "windows"
 )]
 
+mod ass_editor;
 mod audio_interaction;
 mod bridge;
 mod document_actions;
@@ -109,7 +110,7 @@ use gpui_kit::{
         Icon, Root, StyledExt, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
     },
@@ -396,6 +397,12 @@ struct Appearance {
     #[serde(default)]
     soft_line_break: bool,
     #[serde(default)]
+    syntax: bool,
+    #[serde(default)]
+    call_tips: bool,
+    #[serde(default)]
+    underline_endpoints: bool,
+    #[serde(default)]
     highlight_visible: bool,
     #[serde(default)]
     focus_grid: bool,
@@ -670,12 +677,15 @@ enum HostDialog {
     },
     Export {
         formats: Vec<ExportFormat>,
+        rates: host_dialogs::ExportRates,
         encodings: Vec<String>,
         encoding: String,
         busy: bool,
     },
     Fonts {
         fonts: Vec<FontEntry>,
+        diagnostics: Vec<String>,
+        summary: String,
         busy: bool,
     },
     Kanji(kanji_panel::KanjiState),
@@ -684,6 +694,7 @@ enum HostDialog {
 #[derive(Clone, Debug)]
 struct ExportFormat {
     name: String,
+    framerate: bool,
     description: String,
     checked: bool,
 }
@@ -1431,7 +1442,8 @@ struct Workspace {
     time_in_frames: bool,
     show_original: bool,
     editor_original: String,
-    editor: Entity<TextareaState>,
+    editor: Entity<EditorState>,
+    ass: ass_editor::AssEditor,
     search: Entity<InputState>,
     command_search: Entity<InputState>,
     catalog: Arc<Catalog>,
@@ -1562,8 +1574,10 @@ impl Workspace {
                     cx.notify();
                 }),
             ];
-        let editor = cx.new(|cx| TextareaState::new(window, cx));
-        editor.update(cx, |state, cx| state.set_submit_on_enter(true, cx));
+        let editor = cx.new(|cx| EditorState::new(window, cx)
+            .line_number(false).folding(false).indent_guides(false).searchable(false)
+            .auto_close(false).smart_indent(false).soft_wrap(true).submit_on_enter(true));
+        let ass = ass_editor::AssEditor::new(&editor, cx);
         let editor_for_events = editor.clone();
         let search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1627,6 +1641,10 @@ impl Workspace {
             let bridge = bridge.clone();
             let pending_edits = pending_edits.clone();
             move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
+                    return;
+                }
                 if let InputEvent::PressEnter { shift, .. } = event {
                     // Enter commits the edit box and steps to the next line,
                     // creating one at the end of the script (Aegisub's default
@@ -1765,6 +1783,7 @@ impl Workspace {
             show_original: false,
             editor_original: String::new(),
             editor,
+            ass,
             search,
             command_search,
             catalog: Arc::new(Catalog::default()),
@@ -2127,12 +2146,16 @@ async fn invoke_weak(
     }
 }
 
-fn run(endpoint: String, token: String) -> Result<()> {
+struct HostExecutable(std::path::PathBuf);
+impl gpui_kit::Global for HostExecutable {}
+
+fn run(endpoint: String, token: String, host: HostExecutable) -> Result<()> {
     application()
         .with_assets(workspace_theme::StudioAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             cx.set_global(crate::page::SegmentBounds::default());
+            cx.set_global(host);
             Theme::change(ThemeMode::Dark, None, cx);
             workspace_theme::apply(cx);
             cx.on_window_closed(|cx, _| {
@@ -2142,7 +2165,7 @@ fn run(endpoint: String, token: String) -> Result<()> {
             })
             .detach();
             let bridge = Bridge::new(endpoint, token);
-            if let Err(error) = open_workspace(cx, bridge, None, None) {
+            if let Err(error) = open_workspace(cx, bridge, None) {
                 eprintln!("Could not create GPUI window: {error:#}");
                 cx.quit();
             }
@@ -2154,18 +2177,20 @@ fn run(endpoint: String, token: String) -> Result<()> {
 fn main() -> Result<()> {
     let mut endpoint = None;
     let mut token = None;
-    let mut args = std::env::args().skip(1);
+    let mut host = None;
+    let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--bridge" => endpoint = args.next(),
-            "--token" => token = args.next(),
+        match arg.to_str() {
+            Some("--bridge") => endpoint = args.next().and_then(|s| s.into_string().ok()),
+            Some("--token") => token = args.next().and_then(|s| s.into_string().ok()),
+            Some("--host") => host = args.next().map(|s| HostExecutable(s.into())),
             _ => {}
         }
     }
     let endpoint =
         endpoint.context("missing --bridge endpoint; launch this prototype from Neo Aegisub")?;
     let token = token.context("missing --token; launch this prototype from Neo Aegisub")?;
-    run(endpoint, token)
+    run(endpoint, token, host.context("missing --host executable")?)
 }
 
 #[cfg(test)]

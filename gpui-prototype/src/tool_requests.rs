@@ -59,6 +59,9 @@ impl Workspace {
                         view.spelling.dictionary_checked = action == "state"
                             && state.dictionary_word == view.spelling.dictionary_word;
                         view.spelling.receive(state, action != "state");
+                        if matches!(action.as_str(), "configure" | "add" | "remove") {
+                            view.ass.invalidate();
+                        }
                         view.spelling.confirm_remove = false;
                         if action == "remove" {
                             view.spelling.dictionary_checked = false;

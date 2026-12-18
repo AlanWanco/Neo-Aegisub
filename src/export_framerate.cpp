@@ -52,13 +52,23 @@ void AssTransformFramerateFilter::ProcessSubs(AssFile *subs) {
 }
 
 void AssTransformFramerateFilter::LoadSettings(bool, agi::Context *c) {
-	this->c = c;
-
-	// The filter runs with the frame rates the project already has: the video's
-	// and the timecodes'. The export panel no longer offers a per-run override.
 	auto provider = c->project->VideoProvider();
 	Output = c->project->Timecodes();
 	Input = provider ? provider->GetFPS() : Output;
+}
+
+void AssTransformFramerateFilter::LoadSettings(ExportFramerate const& settings, agi::Context *c) {
+	Input = agi::vfr::Framerate(settings.input);
+	if (settings.output)
+		Output = agi::vfr::Framerate(*settings.output);
+	else {
+		if (!c->project->Timecodes().IsVFR())
+			throw agi::InvalidInputException("未加载可变帧率时间码");
+		Output = c->project->Timecodes();
+	}
+	if (!Input.IsLoaded() || !Output.IsLoaded())
+		throw agi::InvalidInputException("帧率必须大于零");
+	if (settings.reverse) std::swap(Input, Output);
 }
 
 /// Truncate a time to centisecond precision

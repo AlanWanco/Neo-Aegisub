@@ -32,6 +32,13 @@
 #include "ass_export_filter.h"
 
 #include <libaegisub/vfr.h>
+#include <optional>
+
+struct ExportFramerate {
+	double input;
+	std::optional<double> output; // Empty selects the project's variable timecodes.
+	bool reverse;
+};
 
 class AssDialogue;
 class AssOverrideParameter;
@@ -39,7 +46,6 @@ class AssOverrideParameter;
 /// @class AssTransformFramerateFilter
 /// @brief Transform subtitle times, including those in override tags, from an input framerate to an output framerate
 class AssTransformFramerateFilter final : public AssExportFilter {
-	agi::Context *c = nullptr;
 	AssDialogue *line = nullptr;
 	int newStart = 0;
 	int newEnd = 0;
@@ -72,4 +78,5 @@ public:
 	AssTransformFramerateFilter();
 	void ProcessSubs(AssFile *subs) override;
 	void LoadSettings(bool is_default, agi::Context *c) override;
+	void LoadSettings(ExportFramerate const& settings, agi::Context *c);
 };

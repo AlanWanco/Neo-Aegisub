@@ -13,6 +13,7 @@
 #include "text_selection_controller.h"
 
 #include <libaegisub/ass/dialogue_parser.h>
+#include <libaegisub/calltip_provider.h>
 #include <libaegisub/cajun/writer.h>
 #include <libaegisub/spellchecker.h>
 
@@ -108,11 +109,57 @@ struct Spelling::Impl {
 Spelling::Spelling(agi::Context *context) : impl(std::make_unique<Impl>(context)) { }
 Spelling::~Spelling() = default;
 
+static std::string encode(json::Object const& result) {
+	std::ostringstream stream;
+	agi::JsonWriter::Write(result, stream);
+	auto response = stream.str();
+	response.erase(std::remove(response.begin(), response.end(), '\n'), response.end());
+	return response;
+}
+
 std::string Spelling::Request(json::Object const& request) {
+	std::string const& action = request.at("action");
+	if (action == "analyze") {
+		std::string const& text = request.at("text");
+		bool templ = static_cast<json::Boolean const&>(request.at("template"));
+		auto tokens = agi::ass::TokenizeDialogueBody(text, templ);
+		agi::ass::SplitWords(text, tokens);
+		json::Object result;
+		result["ok"] = true;
+		if (static_cast<json::Boolean const&>(request.at("highlight"))) {
+			if (!impl->checker) impl->checker = SpellCheckerFactory::GetSpellChecker();
+			json::Array spans;
+			size_t offset = 0;
+			for (auto span : agi::ass::SyntaxHighlight(text, tokens, impl->checker.get())) {
+				if (span.type != agi::ass::SyntaxStyle::NORMAL) {
+					json::Array item;
+					item.emplace_back(static_cast<int64_t>(offset));
+					item.emplace_back(static_cast<int64_t>(offset + span.length));
+					item.emplace_back(static_cast<int64_t>(span.type));
+					spans.emplace_back(std::move(item));
+				}
+				offset += span.length;
+			}
+			result["spans"] = std::move(spans);
+		}
+		if (auto it = request.find("cursor"); it != request.end()) {
+			int64_t pos = static_cast<json::Integer const&>(it->second);
+			if (pos < 0 || static_cast<size_t>(pos) > text.size()) throw std::invalid_argument("invalid cursor");
+			auto tip = agi::GetCalltip(tokens, text, pos);
+			if (tip.text) {
+				std::string signature(tip.text);
+				json::Array parts;
+				parts.emplace_back(signature.substr(0, tip.highlight_start));
+				parts.emplace_back(signature.substr(tip.highlight_start, tip.highlight_end - tip.highlight_start));
+				parts.emplace_back(signature.substr(tip.highlight_end));
+				result["tip"] = std::move(parts);
+			}
+		}
+		return encode(result);
+	}
 	impl->Initialize();
 	auto context = impl->context;
 	auto checker = impl->checker.get();
-	std::string const& action = request.at("action");
 	if (action != "state" && (!checker || checker->GetLanguageList().empty())) throw std::invalid_argument("no spelling dictionary is available");
 	int changed = 0;
 	if (action == "configure") {
@@ -203,9 +250,6 @@ std::string Spelling::Request(json::Object const& request) {
 		result["dictionary_word"] = candidate;
 		result["can_remove"] = checker->CanRemoveWord(candidate);
 	}
-	std::ostringstream stream;
-	agi::JsonWriter::Write(result, stream);
-	auto response = stream.str(); response.erase(std::remove(response.begin(), response.end(), '\n'), response.end());
-	return response;
+	return encode(result);
 }
 }

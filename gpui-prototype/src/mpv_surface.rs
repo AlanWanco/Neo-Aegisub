@@ -489,15 +489,15 @@ impl MpvSurface {
     }
 
     /// The window mpv draws into, for stacking the host's subtitle layer
-    /// directly above it. macOS attaches that layer to the picture instead.
+    /// directly above it and below the workspace's tool windows.
     pub fn native_window(&self) -> Option<usize> {
         #[cfg(target_os = "windows")]
         {
             Some(self.video.hwnd())
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
-            None
+            self.video.window()
         }
     }
 
@@ -660,7 +660,7 @@ impl Drop for MpvSurface {
 }
 
 #[cfg(target_os = "macos")]
-mod platform {
+pub(super) mod platform {
     use anyhow::{Result, anyhow};
     use gpui_kit::{Bounds, Pixels, Window};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -707,6 +707,14 @@ mod platform {
     type SelIdx = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void;
     type SelUsize = unsafe extern "C" fn(*mut c_void, *const c_void) -> usize;
     type SelUsizeArg = unsafe extern "C" fn(*mut c_void, *const c_void, usize);
+
+    pub(crate) unsafe fn order_above(window: *mut c_void, anchor: *mut c_void) {
+        type Order = unsafe extern "C" fn(*mut c_void, *const c_void, isize, usize);
+        unsafe {
+            let number = msg_send::<SelUsize>()(anchor, selector(c"windowNumber"));
+            msg_send::<Order>()(window, selector(c"orderWindow:relativeTo:"), NS_WINDOW_ABOVE, number);
+        }
+    }
     type SelCStrGet = unsafe extern "C" fn(*mut c_void, *const c_void) -> *const c_char;
     type SelVoid = unsafe extern "C" fn(*mut c_void, *const c_void);
     type SelBool = unsafe extern "C" fn(*mut c_void, *const c_void, i8);
@@ -861,6 +869,10 @@ mod platform {
             })
         }
 
+        pub fn window(&self) -> Option<usize> {
+            self.visible.then_some(self.child as usize)
+        }
+
         /// mpv options that route its picture to this window.
         pub fn options(&self) -> Vec<(&'static str, String)> {
             vec![
@@ -930,7 +942,7 @@ mod platform {
                             self.child,
                             NS_WINDOW_ABOVE,
                         );
-                        msg_send::<SelObjArg>()(self.child, selector(c"orderFront:"), ptr::null_mut());
+                        order_above(self.child, self.parent_window);
                     } else {
                         msg_send::<SelObjArg>()(self.child, selector(c"orderOut:"), ptr::null_mut());
                     }
@@ -995,7 +1007,9 @@ mod platform {
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SW_HIDE: i32 = 0;
-    const SW_SHOWNOACTIVATE: i32 = 4;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    const GW_HWNDPREV: u32 = 3;
     const WM_CLOSE: u32 = 0x0010;
     const WM_NCHITTEST: u32 = 0x0084;
     const HTTRANSPARENT: isize = -1;
@@ -1044,6 +1058,7 @@ mod platform {
             cy: i32,
             flags: u32,
         ) -> i32;
+        fn GetWindow(hwnd: Hwnd, command: u32) -> Hwnd;
         fn GetDpiForWindow(hwnd: Hwnd) -> u32;
         fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
@@ -1227,25 +1242,32 @@ mod platform {
             let frame = (left, top, (right - left).max(0), (bottom - top).max(0));
             let placed = ((origin.x, origin.y), frame);
             let fits = frame.2 > 0 && frame.3 > 0;
-            if fits && self.placed != Some(placed) {
-                unsafe {
-                    SetWindowPos(
-                        self.hwnd,
-                        ptr::null_mut(),
-                        frame.0,
-                        frame.1,
-                        frame.2,
-                        frame.3,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
-                self.placed = Some(placed);
+            if !visible || !fits {
+                if self.visible {
+                    unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                    self.visible = false;
+                }
+                return;
             }
-            let visible = visible && fits;
-            if self.visible != visible {
-                let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-                unsafe { ShowWindow(self.hwnd, cmd) };
-                self.visible = visible;
+            if self.visible && self.placed == Some(placed) {
+                return;
+            }
+            // Show directly above the workspace, below its existing tool windows.
+            // The subtitle layer in turn inserts itself just above this popup.
+            let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+            let after = if self.visible {
+                ptr::null_mut()
+            } else {
+                unsafe { GetWindow(self.parent, GW_HWNDPREV) }
+            };
+            if self.visible || after == self.hwnd {
+                flags |= SWP_NOZORDER;
+            }
+            if unsafe {
+                SetWindowPos(self.hwnd, after, frame.0, frame.1, frame.2, frame.3, flags)
+            } != 0 {
+                self.placed = Some(placed);
+                self.visible = true;
             }
         }
 

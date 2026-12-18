@@ -39,6 +39,7 @@
 #include <vector>
 
 class AssExportFilter;
+struct ExportFramerate;
 namespace agi { struct Context; }
 
 class AssExporter {
@@ -61,7 +62,7 @@ public:
 	/// Apply selected export filters and save with the given charset
 	/// @param file Target filename
 	/// @param charset Target charset
-	void Export(agi::fs::path const& file, const char *charset);
+	void Export(agi::fs::path const& file, const char *charset, ExportFramerate const *framerate);
 
 	/// Get the description of the named export filter
 	/// @throws std::string if filter is not found

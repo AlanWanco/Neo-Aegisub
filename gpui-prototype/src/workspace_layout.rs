@@ -29,13 +29,16 @@ impl Render for Workspace {
             window, cx);
         let focus_area = self.focus_area(window, cx);
         self.sync_native_video(window, cx);
+        let mut template = false;
         if let Some(line) = self
             .snapshot
             .lines
             .iter()
             .find(|line| line.id == self.selected_line)
         {
+            template = line.comment && line.effect.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("template"));
             if self.editor_line_id != line.id {
+                self.ass.invalidate();
                 // "Show original" means the text this line had when it was picked,
                 // so it is captured on selection rather than every frame.
                 self.editor_original = line.text.clone();
@@ -61,6 +64,7 @@ impl Render for Workspace {
             self.editor
                 .update(cx, |state, cx| state.set_selected_range(start..end, cx));
         }
+        self.refresh_ass_editor(template, window, cx);
         if let Some(line) = self
             .snapshot
             .lines
@@ -374,7 +378,7 @@ impl Render for Workspace {
                     .min_h_0()
                     .gap_0p5();
                 if show_audio {
-                    let line_text = self.timed_line_text();
+                    let line = self.snapshot.lines.iter().find(|line| line.id == self.selected_line);
                     left = left
                         .child(self.audio.render_compact(
                             &self.snapshot.audio,
@@ -382,7 +386,7 @@ impl Render for Workspace {
                             &self.snapshot.appearance,
                             self.audio_panel_height,
                             focus_area == KeyFocus::Audio,
-                            &line_text,
+                            line,
                             cx,
                         ))
                         .child(audio_handle);

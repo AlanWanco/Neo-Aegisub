@@ -507,7 +507,8 @@ impl Workspace {
             self.subtitle_filter_cache = Some((query, Arc::new(indices)));
         }
         let indices = self.subtitle_filter_cache.as_ref().map(|(_, rows)| rows.clone());
-        let editor = Textarea::new(&self.editor)
+        let editor = Editor::new(&self.editor)
+            .font_family(Theme::global(cx).font_family.clone())
             .aria_label("所选字幕文本")
             .bg(appearance.color("Colour/Subtitle/Background", p.inset))
             .text_color(appearance.color("Colour/Subtitle/Syntax/Normal", p.text))
@@ -944,6 +945,7 @@ impl Workspace {
                         )
                     })
                     .child(editor.flex_1().min_h(px(40.)))
+                    .children(self.ass.hint(&p))
                     .child(
                         div()
                             .h_flex()

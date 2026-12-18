@@ -144,12 +144,29 @@ struct dialogue_tokens final : lex::lexer<Lexer> {
 
 		this->self("TAGSTART")
 			= string("\\s+", WHITESPACE)
-			| string("r|fn", TAG_NAME)[_state = "ARG"]
+			| string("r|fn|rnd[xyzs]?|moves[34]", TAG_NAME)[_state = "ARG"]
+			| string("[1-4]img", TAG_NAME)[_state = "IMGSTART"]
 			| char_('\\', TAG_START)
 			| char_('}', OVR_END)[_state = "INITIAL"]
 			| string("[a-z0-9]", TAG_NAME)[_state = "TAGNAME"]
 			| string(".", COMMENT)[_state = "OVR"]
 			| kara_templater
+			;
+
+		// Backslashes in VSFilterMod image paths are directory separators.
+		this->self("IMGSTART")
+			= char_('(', OPEN_PAREN)[(++ref(paren_depth), _state = "IMGPATH")]
+			| char_('}', OVR_END)[_state = "INITIAL"]
+			| char_('\\', TAG_START)[_state = "TAGSTART"]
+			| string("\\s+", WHITESPACE)
+			| string(".", ARG)[_state = "ARG"]
+			;
+		this->self("IMGPATH")
+			= char_('}', OVR_END)[_state = "INITIAL"]
+			| char_(',', ARG_SEP)[_state = "ARG"]
+			| char_(')', CLOSE_PAREN)[(--ref(paren_depth), _state = "ARG", if_(ref(paren_depth) == 0)[_state = "OVR"])]
+			| kara_templater
+			| string(".", ARG)
 			;
 
 		this->self("TAGNAME")

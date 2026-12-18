@@ -201,6 +201,17 @@ namespace gpui {
 std::string Appearance() {
 	json::Object colors;
 	json::Array default_colors;
+	for (auto key : {"Colour/Subtitle/Syntax/Comment", "Colour/Subtitle/Syntax/Drawing Command",
+	                 "Colour/Subtitle/Syntax/Drawing X", "Colour/Subtitle/Syntax/Drawing Y",
+	                 "Colour/Subtitle/Syntax/Brackets", "Colour/Subtitle/Syntax/Slashes",
+	                 "Colour/Subtitle/Syntax/Tags", "Colour/Subtitle/Syntax/Parameters",
+	                 "Colour/Subtitle/Syntax/Error", "Colour/Subtitle/Syntax/Background/Error",
+	                 "Colour/Subtitle/Syntax/Line Break", "Colour/Subtitle/Syntax/Karaoke Template",
+	                 "Colour/Subtitle/Syntax/Karaoke Variable"}) {
+		if (OPT_GET(key)->IsDefault()) continue;
+		auto color = ui::OptionColour(key);
+		colors[key] = static_cast<int64_t>((uint32_t(color.r) << 24) | (uint32_t(color.g) << 16) | (uint32_t(color.b) << 8) | color.a);
+	}
 	for (auto key : {"Colour/Subtitle Grid/Standard", "Colour/Subtitle Grid/Background/Background", "Colour/Subtitle Grid/Selection", "Colour/Subtitle Grid/Background/Selection", "Colour/Subtitle Grid/Background/Comment", "Colour/Subtitle Grid/Background/Selected Comment", "Colour/Subtitle Grid/Background/Inframe", "Colour/Subtitle Grid/Lines", "Colour/Subtitle Grid/Header", "Colour/Subtitle/Background", "Colour/Subtitle/Syntax/Normal", "Colour/Audio Display/Play Cursor", "Colour/Audio Display/Line boundary Start", "Colour/Audio Display/Line boundary End", "Colour/Audio Display/Line Boundary Inactive Line"}) {
 		auto color = ui::OptionColour(key);
 		if (std::string_view(key).starts_with("Colour/Subtitle") && OPT_GET(key)->IsDefault()) default_colors.emplace_back(key);
@@ -213,7 +224,10 @@ std::string Appearance() {
 	result["grid_size"] = OPT_GET("Subtitle/Grid/Font Size")->GetInt();
 	result["edit_font"] = OPT_GET("Subtitle/Edit Box/Font Face")->GetString();
 	result["edit_size"] = OPT_GET("Subtitle/Edit Box/Font Size")->GetInt();
+	result["underline_endpoints"] = OPT_GET("Colour/Subtitle/Syntax/Underline/Drawing Endpoint")->GetBool();
 	result["soft_line_break"] = OPT_GET("Subtitle/Edit Box/Soft Line Break")->GetBool();
+	result["syntax"] = OPT_GET("Subtitle/Highlight/Syntax")->GetBool();
+	result["call_tips"] = OPT_GET("App/Call Tips")->GetBool();
 	result["highlight_visible"] = OPT_GET("Subtitle/Grid/Highlight Subtitles in Frame")->GetBool();
 	result["focus_grid"] = OPT_GET("Subtitle/Grid/Focus Allow")->GetBool();
 	result["grid_widths"] = OPT_GET("Subtitle/Grid/GPUI Column Widths")->GetString();
@@ -386,7 +400,8 @@ std::string Preferences(json::Object const& request) {
 			"Audio/Renderer/Spectrum/FreqCurve", "Audio/Renderer/Spectrum/Memory Max"
 		};
 		std::string note;
-		if (live_gpui.count(key)) note = "GPUI 工作区即时应用，并与 wx 界面共享设置。";
+		if (live_gpui.count(key) || key == "App/Call Tips" || key == "Subtitle/Highlight/Syntax" || key.starts_with("Colour/Subtitle/Syntax/"))
+			note = "GPUI 工作区即时应用，并与 wx 界面共享设置。";
 		else if (key == "Video/Default Zoom") note = "新建窗口时使用该默认值；当前视频可用缩放按钮调整。";
 		else if (key == "Audio/Provider" || key == "Audio/Player" || key == "Video/Provider" || key == "Subtitle/Provider" || key.starts_with("Provider/") || key.starts_with("Player/") || key.starts_with("Audio/Cache/")) note = "后端或缓存设置在重新打开媒体时生效；对应的 GPUI 控件行为仍待验证。";
 		else note = "设置已保存；对应的 GPUI 控件行为仍待移植。";

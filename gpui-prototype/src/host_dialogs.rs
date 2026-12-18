@@ -1,5 +1,15 @@
 use super::*;
 
+pub(super) struct ExportRates {
+    initial: String,
+    video: Option<f64>,
+    has_vfr: bool,
+    variable: bool,
+    reverse: bool,
+    inputs: Option<[Entity<InputState>; 2]>,
+    error: Option<String>,
+}
+
 impl Workspace {
     /// The host can answer a colour pick with its own wx dialog; the front end
     /// asks for the starting colour first so the picker can be ours.
@@ -236,6 +246,7 @@ impl Workspace {
                 .map(|list| {
                     list.iter()
                         .map(|format| ExportFormat {
+                            framerate: format["framerate"] == true,
                             name: format["name"].as_str().unwrap_or("").to_owned(),
                             description: format["description"].as_str().unwrap_or("").to_owned(),
                             checked: format["checked"].as_bool().unwrap_or(false),
@@ -253,6 +264,15 @@ impl Workspace {
                 .unwrap_or_default();
             let encoding = value["encoding"].as_str().unwrap_or("").to_owned();
             view.host_dialog = Some(HostDialog::Export {
+                rates: ExportRates {
+                    initial: format!("{:.3}", value["input_fps"].as_f64().unwrap_or(23.976)),
+                    video: value["video_fps"].as_f64(),
+                    has_vfr: value["vfr"] == true,
+                    variable: value["vfr"] == true,
+                    reverse: false,
+                    inputs: None,
+                    error: None,
+                },
                 formats,
                 encodings,
                 encoding,
@@ -264,6 +284,7 @@ impl Workspace {
     fn export_script(&mut self, cx: &mut Context<Self>) {
         let Some(HostDialog::Export {
             formats,
+            rates,
             encoding,
             busy,
             ..
@@ -279,12 +300,20 @@ impl Workspace {
             .filter(|format| format.checked)
             .map(|format| format.name.clone())
             .collect();
-        if filters.is_empty() {
-            self.status = "至少选择一个导出格式".into();
-            cx.notify();
-            return;
+        let mut request = json!({"op":"dialog", "action":"export", "filters":filters, "encoding":encoding});
+        if formats.iter().any(|f| f.checked && f.framerate) {
+            let Some([input, output]) = &rates.inputs else { return };
+            let input = input.read(cx).value().trim().to_owned();
+            let output = output.read(cx).value().trim().to_owned();
+            let valid = |s: &str| s.parse::<f64>().is_ok_and(|fps| fps > 0. && fps <= 1000.);
+            if !valid(&input) || (!rates.variable && !valid(&output)) {
+                rates.error = Some("帧率必须大于 0 且不超过 1000".into());
+                cx.notify();
+                return;
+            }
+            request["framerate"] = json!({"input":input, "output":output, "vfr":rates.variable, "reverse":rates.reverse});
         }
-        let encoding = encoding.clone();
+        rates.error = None;
         *busy = true;
         let stem = std::path::Path::new(&self.snapshot.file)
             .file_stem()
@@ -308,15 +337,8 @@ impl Workspace {
                 return;
             };
             let path = file.path().to_string_lossy().to_string();
-            let result = bridge
-                .call(json!({
-                    "op": "dialog",
-                    "action": "export",
-                    "path": path,
-                    "filters": filters,
-                    "encoding": encoding,
-                }))
-                .await;
+            request["path"] = json!(path);
+            let result = bridge.call(request).await;
             let _ = weak.update(cx, |view, cx| {
                 match result {
                     Ok(_) => {
@@ -324,10 +346,10 @@ impl Workspace {
                         view.status = format!("已导出到 {path}");
                     }
                     Err(error) => {
-                        if let Some(HostDialog::Export { busy, .. }) = &mut view.host_dialog {
+                        if let Some(HostDialog::Export { busy, rates, .. }) = &mut view.host_dialog {
                             *busy = false;
+                            rates.error = Some(format!("导出失败：{error}"));
                         }
-                        view.status = format!("导出失败：{error}");
                     }
                 }
                 cx.notify();
@@ -337,20 +359,37 @@ impl Workspace {
         cx.notify();
     }
 
+    fn font_report(value: &Value) -> HostDialog {
+        let fonts = value["fonts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|font| FontEntry {
+                name: font["name"].as_str().unwrap_or_default().to_owned(),
+                size: font["size"].as_i64().unwrap_or_default(),
+            })
+            .collect();
+        let mut diagnostics = Vec::new();
+        for (key, prefix) in [("errors", "失败："), ("skipped", "同名文件已跳过："), ("diagnostics", "")] {
+            for message in value[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                diagnostics.push(format!("{prefix}{}", message.trim()));
+            }
+        }
+        let summary = match value["copied"].as_u64() {
+            Some(copied) => format!(
+                "已复制 {copied} 个，跳过 {} 个，失败 {} 个 · {}",
+                value["skipped"].as_array().map_or(0, Vec::len),
+                value["errors"].as_array().map_or(0, Vec::len),
+                value["destination"].as_str().unwrap_or_default(),
+            ),
+            None => "复制时会跳过同名文件，保留已有内容。".into(),
+        };
+        HostDialog::Fonts { fonts, diagnostics, summary, busy: false }
+    }
+
     pub(super) fn open_font_collector(&mut self, cx: &mut Context<Self>) {
         self.dialog_call("font_collect", cx, |view, value, _| {
-            let fonts = value["fonts"]
-                .as_array()
-                .map(|list| {
-                    list.iter()
-                        .map(|font| FontEntry {
-                            name: font["name"].as_str().unwrap_or("").to_owned(),
-                            size: font["size"].as_i64().unwrap_or(0),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            view.host_dialog = Some(HostDialog::Fonts { fonts, busy: false });
+            view.host_dialog = Some(Self::font_report(value));
         });
     }
 
@@ -378,24 +417,32 @@ impl Workspace {
                 });
                 return;
             };
-            let destination = directory.path().to_string_lossy().to_string();
-            let result = bridge
-                .call(json!({
+            let result = match directory.path().to_str() {
+                Some(destination) => bridge.call(json!({
                     "op": "dialog",
                     "action": "font_copy",
                     "destination": destination,
-                }))
-                .await;
+                })).await.map_err(|error| error.to_string()),
+                None => Err("目录路径不是有效的 UTF-8 文本".to_owned()),
+            };
             let _ = weak.update(cx, |view, cx| {
-                if let Some(HostDialog::Fonts { busy, .. }) = &mut view.host_dialog {
-                    *busy = false;
-                }
                 match result {
                     Ok(value) => {
-                        let copied = value["copied"].as_i64().unwrap_or(0);
-                        view.status = format!("已复制 {copied} 个字体文件到 {destination}");
+                        let report = Self::font_report(&value);
+                        if let HostDialog::Fonts { summary, .. } = &report {
+                            view.status = summary.clone();
+                        }
+                        if matches!(view.host_dialog, Some(HostDialog::Fonts { busy: true, .. })) {
+                            view.host_dialog = Some(report);
+                        }
                     }
-                    Err(error) => view.status = format!("复制字体失败：{error}"),
+                    Err(error) => {
+                        view.status = format!("复制字体失败：{error}");
+                        if let Some(HostDialog::Fonts { busy, summary, .. }) = &mut view.host_dialog {
+                            *busy = false;
+                            summary.clone_from(&view.status);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -518,6 +565,21 @@ impl Workspace {
     }
 
     pub(super) fn close_host_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(HostDialog::Export { formats, busy, .. }) = &self.host_dialog {
+            if *busy { return; }
+            let filters: Vec<_> = formats.iter().filter(|f| f.checked).map(|f| &f.name).collect();
+            let request = json!({"op":"dialog", "action":"export_selection", "filters":filters});
+            let bridge = self.bridge.clone();
+            let weak = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                if let Err(error) = bridge.call(request).await {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.status = format!("保存导出滤镜失败：{error}");
+                        cx.notify();
+                    });
+                }
+            }).detach();
+        }
         if matches!(&self.host_dialog, Some(HostDialog::Kanji(state)) if state.busy()) {
             return;
         }
@@ -929,6 +991,7 @@ impl Workspace {
             HostDialog::Export {
                 formats,
                 encodings,
+                rates,
                 encoding,
                 busy,
             } => {
@@ -937,7 +1000,7 @@ impl Workspace {
                     .id("host-dialog-formats")
                     .v_flex()
                     .gap_1()
-                    .h(px(230.))
+                    .h(px(166.))
                     .overflow_y_scrollbar()
                     .rounded(px(workspace_theme::RADIUS_MD))
                     .border_1()
@@ -951,6 +1014,7 @@ impl Workspace {
                     list = list.child(
                         div()
                             .id(("export-format", index))
+                            .flex_shrink_0()
                             .h_flex()
                             .gap_3()
                             .items_start()
@@ -988,10 +1052,23 @@ impl Workspace {
                                         )
                                     }),
                             )
+                            .children([("上移", index.checked_sub(1)), ("下移", (index + 1 < formats.len()).then_some(index + 1))].into_iter().map(|(label, target)| {
+                                Button::new((label, index)).label(label).small().ghost()
+                                    .disabled(busy || target.is_none())
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let (Some(to), Some(HostDialog::Export { formats, .. })) = (target, &mut view.host_dialog) {
+                                            formats.swap(index, to);
+                                            cx.notify();
+                                        }
+                                    }))
+                            }))
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                if let Some(HostDialog::Export { formats, .. }) =
+                                if busy { return; }
+                                if let Some(HostDialog::Export { formats, rates, .. }) =
                                     view.host_dialog.as_mut()
                                 {
+                                    rates.error = None;
                                     if let Some(format) = formats.get_mut(index) {
                                         format.checked = !format.checked;
                                     }
@@ -1008,7 +1085,7 @@ impl Workspace {
                     .items_center()
                     .child(div().w(px(64.)).text_xs().text_color(p.muted).child("编码"))
                     .child(
-                        crate::page::select_trigger(cx, "export-encoding", encoding.clone(), false)
+                        crate::page::select_trigger(cx, "export-encoding", encoding.clone(), busy)
                             .w(px(240.))
                             .dropdown_menu(move |mut menu, _, _| {
                                 for name in options.iter() {
@@ -1036,18 +1113,69 @@ impl Workspace {
                     .v_flex()
                     .gap_3()
                     .child(list)
+                    .child(div().h_flex().gap_2().children([("全选", true), ("全不选", false)].into_iter().map(|(label, checked)| {
+                        Button::new(label).label(label).small().outline().disabled(busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(HostDialog::Export { formats, rates, .. }) = &mut view.host_dialog {
+                                    rates.error = None;
+                                    for f in formats { f.checked = checked; }
+                                    cx.notify();
+                                }
+                            }))
+                    })))
+                    .when(formats.iter().any(|f| f.checked && f.framerate), |body| {
+                        let initial = &rates.initial;
+                        let [input, output] = rates.inputs.get_or_insert_with(|| {
+                            std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx).default_value(initial.clone())))
+                        });
+                        let video = rates.video;
+                        let field = input.clone();
+                        body.child(div().h_flex().items_center().gap_2().text_sm()
+                            .child(div().w(px(64.)).child("输入帧率"))
+                            .child(div().w(px(110.)).child(Input::new(input).disabled(busy)))
+                            .child(Button::new("export-video-fps").small().outline().label("从视频获取")
+                                .disabled(busy || video.is_none())
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    if let Some(fps) = video {
+                                        field.update(cx, |state, cx| state.set_value(fps.to_string(), window, cx));
+                                    }
+                                })))
+                            .child(Button::new("export-reverse").small().outline().label("反向转换")
+                                .selected(rates.reverse).toggled(rates.reverse).disabled(busy)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if let Some(HostDialog::Export { rates, .. }) = &mut view.host_dialog {
+                                        rates.reverse = !rates.reverse;
+                                        cx.notify();
+                                    }
+                                }))))
+                        .child(div().h_flex().items_center().gap_2().text_sm()
+                            .child(div().w(px(64.)).child("输出帧率"))
+                            .child(div().w(px(110.)).child(Input::new(output).disabled(busy || rates.variable)))
+                            .children([("固定帧率", false), ("可变帧率", true)].into_iter().map(|(label, variable)| {
+                                Button::new(label).small().outline().label(label)
+                                    .selected(rates.variable == variable).toggled(rates.variable == variable)
+                                    .disabled(busy || (variable && !rates.has_vfr))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(HostDialog::Export { rates, .. }) = &mut view.host_dialog {
+                                            rates.variable = variable;
+                                            cx.notify();
+                                        }
+                                    }))
+                            })))
+                    })
                     .child(encoding_row)
+                    .when_some(rates.error.clone(), |v, message| v.child(div().text_xs().child(message)))
                     .when(busy, |v| {
                         v.child(div().text_xs().text_color(p.muted).child("正在导出…"))
                     });
                 (
                     "导出字幕".into(),
-                    "选择要写入的格式与编码".into(),
+                    "按列表顺序应用滤镜，留空则直接导出".into(),
                     body.into_any_element(),
                     div().into_any_element(),
                 )
             }
-            HostDialog::Fonts { fonts, busy } => {
+            HostDialog::Fonts { fonts, busy, diagnostics, summary } => {
                 let busy = *busy;
                 let mut list = div()
                     .id("host-dialog-font-files")
@@ -1060,6 +1188,12 @@ impl Workspace {
                     .border_color(p.border)
                     .bg(p.inset)
                     .p(px(8.));
+                for message in diagnostics.iter() {
+                    list = list.child(
+                        div().flex_shrink_0().text_sm().whitespace_normal()
+                            .text_color(p.warning).child(message.clone()),
+                    );
+                }
                 for font in fonts.iter() {
                     let size = if font.size > 0 {
                         format!("{} KB", (font.size as f64 / 1024.).round() as i64)
@@ -1094,18 +1228,12 @@ impl Workspace {
                 let body = div()
                     .v_flex()
                     .gap_3()
-                    .child(list)
-                    .when(fonts.is_empty(), |v| {
-                        v.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child("脚本没有用到需要打包的字体"),
-                        )
-                    })
-                    .when(busy, |v| {
-                        v.child(div().text_xs().text_color(p.muted).child("正在复制…"))
-                    });
+                    .child(div().text_sm().whitespace_normal().child(if busy {
+                        "正在复制…".to_owned()
+                    } else {
+                        summary.clone()
+                    }))
+                    .child(list);
                 (
                     "字体收集".into(),
                     format!("找到 {} 个字体文件", fonts.len()).into(),
@@ -1148,7 +1276,7 @@ impl Workspace {
                         }
                         Some(HostDialog::Export { formats, .. }) => {
                             let checked = formats.iter().filter(|format| format.checked).count();
-                            format!("{checked} / {} 个格式", formats.len())
+                            format!("{checked} / {} 个滤镜", formats.len())
                         }
                         Some(HostDialog::Fonts { fonts, .. }) => {
                             format!("{} 个字体文件", fonts.len())
@@ -1195,6 +1323,7 @@ impl Workspace {
                         |v| {
                             v.child(
                                 Button::new("host-dialog-export")
+                                    .disabled(matches!(self.host_dialog, Some(HostDialog::Export { busy: true, .. })))
                                     .label("导出…")
                                     .primary()
                                     .rounded(px(999.))
@@ -1210,6 +1339,7 @@ impl Workspace {
                         |v| {
                             v.child(
                                 Button::new("host-dialog-copy-fonts")
+                                    .disabled(matches!(&self.host_dialog, Some(HostDialog::Fonts { busy, fonts, .. }) if *busy || fonts.is_empty()))
                                     .label("复制到文件夹…")
                                     .primary()
                                     .rounded(px(999.))

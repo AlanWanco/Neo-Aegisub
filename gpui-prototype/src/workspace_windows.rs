@@ -48,15 +48,11 @@ fn panel_window_size(panel: Panel) -> gpui_kit::Size<gpui_kit::Pixels> {
 pub(super) fn open_workspace(
     cx: &mut App,
     bridge: Bridge,
-    bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
     detached: Option<Panel>,
 ) -> Result<gpui_kit::WindowHandle<gpui_kit::component::Root>> {
-    let window_bounds = match bounds {
-        Some(bounds) => WindowBounds::Windowed(bounds),
-        None => match detached {
-            Some(panel) => WindowBounds::centered(panel_window_size(panel), cx),
-            None => WindowBounds::centered(size(px(1420.), px(920.)), cx),
-        },
+    let window_bounds = match detached {
+        Some(panel) => WindowBounds::centered(panel_window_size(panel), cx),
+        None => WindowBounds::centered(size(px(1420.), px(920.)), cx),
     };
     let title: gpui_kit::SharedString = match detached {
         Some(panel) => format!("Neo Aegisub · {}", panel.label()).into(),
@@ -288,7 +284,7 @@ fn open_panel_window(
     bridge: Bridge,
     panel: Panel,
 ) -> Result<gpui_kit::WindowHandle<gpui_kit::component::Root>> {
-    open_workspace(cx, bridge, None, Some(panel))
+    open_workspace(cx, bridge, Some(panel))
 }
 
 thread_local! {

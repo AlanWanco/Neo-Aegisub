@@ -68,8 +68,9 @@ TEST(lagi_calltip, overloads) {
 }
 
 TEST(lagi_calltip, too_many_args) {
-	expect_tip("{\\pos(100,100,100)}hello", 15, bad_tip);
-	expect_tip("{\\pos(100,100,100)}hello", 3, Calltip{"\\pos(X,Y)", 5, 6, 2});
+	expect_tip("{\\pos(100,100,100,100)}hello", 19, bad_tip);
+	expect_tip("{\\pos(100,100,100)}hello", 3, Calltip{"\\pos(X,Y,Z)", 5, 6, 2});
+	expect_tip("{\\pos(100,100,100)}hello", 15, Calltip{"\\pos(X,Y,Z)", 9, 10, 2});
 }
 
 TEST(lagi_calltip, unknown_tag) {

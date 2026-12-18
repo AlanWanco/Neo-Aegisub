@@ -37,6 +37,7 @@ typedef std::function<void (std::string, int)> FontCollectorStatusCallback;
 struct CollectionResult {
 	/// Characters which could not be found in any font files
 	std::string missing;
+	void AddMissing(int codepoint);
 	/// Paths to the file(s) containing the requested font
 	std::vector<agi::fs::path> paths;
 	bool fake_bold = false;

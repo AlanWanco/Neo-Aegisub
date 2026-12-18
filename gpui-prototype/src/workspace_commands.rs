@@ -503,6 +503,16 @@ impl Workspace {
             .focus_handle(cx)
             .is_focused(window);
         if editor_focused {
+            if key.modifiers.alt && !primary && !key.modifiers.shift
+                && matches!(key.key.as_str(), "1" | "2" | "3" | "4")
+            {
+                let combo = format!("Alt-{}", key.key);
+                if let Some(command) = self.catalog.shortcut("Subtitle Edit Box", &combo) {
+                    self.invoke(json!({"op":"command", "name": command.name}), cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             let line_break =
                 key.key == "enter" && key.modifiers.shift && !primary && !key.modifiers.alt;
             let hard_space = key.key == "space"

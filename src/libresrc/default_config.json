@@ -8,7 +8,7 @@
 			"Save Every Seconds" : 60,
 			"Save on Every Change" : false
 		},
-		"Call Tips" : false,
+		"Call Tips" : true,
 		"First Start" : true,
 		"Hotkey Migrations" : [{"string": "placeholder since empty arrays aren't supported"}],
 		"Language" : "",

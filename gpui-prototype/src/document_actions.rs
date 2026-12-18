@@ -185,32 +185,22 @@ impl Workspace {
         }).detach();
     }
 
-    /// 新建窗口：同一份文档的第二个窗口，各自持有自己的桥接连接。
     pub(super) fn open_new_window(&mut self, cx: &mut Context<Self>) {
-        // Cascade the new window: offset it and shrink it a little, otherwise every
-        // window ends up centered on exactly the same spot.
-        let cascade = cx.windows().len() as f32;
-        let bounds = cx.primary_display().map(|display| {
-            let screen = display.bounds();
-            let step = px(32.) * cascade;
-            let width = (screen.size.width - step * 2. - px(64.))
-                .min(px(1420.))
-                .max(px(880.));
-            let height = (screen.size.height - step * 2. - px(64.))
-                .min(px(920.))
-                .max(px(560.));
-            gpui_kit::Bounds {
-                origin: gpui_kit::point(
-                    screen.origin.x + (screen.size.width - width) / 2. + step,
-                    screen.origin.y + (screen.size.height - height) / 2. + step,
-                ),
-                size: size(width, height),
+        // Each host owns one document. Only tool windows share its bridge.
+        match std::process::Command::new(&cx.global::<HostExecutable>().0).spawn() {
+            Ok(child) => {
+                #[cfg(unix)]
+                std::thread::spawn(move || {
+                    let mut child = child;
+                    child.wait()
+                });
+                #[cfg(windows)]
+                drop(child);
             }
-        });
-        if let Err(error) = open_workspace(cx, self.bridge.clone(), bounds, None) {
-            eprintln!("Could not open another GPUI window: {error:#}");
-            self.status = format!("无法打开新窗口：{error}");
-            cx.notify();
+            Err(error) => {
+                self.status = format!("无法打开新窗口：{error}");
+                cx.notify();
+            }
         }
     }
 

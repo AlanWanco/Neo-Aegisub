@@ -77,7 +77,7 @@ FontMatch process_descriptor(NSFontDescriptor *desc, NSString *name) {
 		ret.weight *= 100;
 
 	ret.family_match = [font.familyName isEqualToString:name];
-	ret.codepoints = [desc objectForKey:NSFontCharacterSetAttribute];
+	ret.codepoints = font.coveredCharacterSet;
 
 	// Some fonts have different family names for OS X and Windows, with all of
 	// the styles in a single family on OS X, but only bold/italic variants in
@@ -210,7 +210,7 @@ CollectionResult CoreTextFontFileLister::GetFontPaths(std::string const& facenam
 		ret.paths.push_back(best.url.fileSystemRepresentation);
 		for (int chr : characters) {
 			if (![best.codepoints longCharacterIsMember:chr]) {
-				ret.missing += chr;
+				ret.AddMissing(chr);
 			}
 		}
 	}

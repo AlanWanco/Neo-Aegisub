@@ -150,7 +150,7 @@ CollectionResult GdiFontFileLister::GetFontPaths(std::string const& facename, in
 
 		for (int character : characters) {
 			if (!font_face_3_sh->HasCharacter((UINT32)character)) {
-				ret.missing += character;
+				ret.AddMissing(character);
 			}
 		}
 	}
@@ -167,7 +167,7 @@ CollectionResult GdiFontFileLister::GetFontPaths(std::string const& facename, in
 		for (int character : characters) {
 			hr = font_sh->HasCharacter((UINT32)character, &exists);
 			if (FAILED(hr) || !exists)
-				ret.missing += character;
+				ret.AddMissing(character);
 		}
 	}
 

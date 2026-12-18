@@ -108,14 +108,10 @@ impl SubtitleLayer {
         native: Option<usize>,
         image: Option<&Arc<Image>>,
     ) {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = native;
-            self.layer.place(viewport, picture, image);
-        }
-        #[cfg(target_os = "windows")]
         if let Some(native) = native {
             self.layer.place(viewport, picture, native, image);
+        } else {
+            self.layer.hide();
         }
     }
 
@@ -365,6 +361,7 @@ mod platform {
             &mut self,
             viewport: Bounds<Pixels>,
             picture: Bounds<Pixels>,
+            native: usize,
             image: Option<&Arc<Image>>,
         ) {
             if !Image::shared(self.content.as_ref().map(|content| &content.source), image) {
@@ -411,8 +408,7 @@ mod platform {
                         NS_WINDOW_ABOVE,
                     );
                 }
-                // mpv raises its own window when it returns after an overlay.
-                msg_send::<SelObjArg>()(self.window, selector(c"orderFront:"), ptr::null_mut());
+                crate::mpv_surface::platform::order_above(self.window, native as *mut c_void);
                 self.visible = true;
             }
         }

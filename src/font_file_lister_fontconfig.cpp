@@ -106,7 +106,7 @@ CollectionResult FontConfigFontFileLister::GetFontPaths(std::string const& facen
 	if (FcPatternGetCharSet(match, FC_CHARSET, 0, &charset) == FcResultMatch) {
 		for (int chr : characters) {
 			if (!FcCharSetHasChar(charset, chr))
-				ret.missing += chr;
+				ret.AddMissing(chr);
 		}
 	}
 

@@ -6,6 +6,10 @@
 #include "localisation.h"
 #include "ass_dialogue.h"
 #include "ass_exporter.h"
+#include "async_video_provider.h"
+#include "export_framerate.h"
+#include "project.h"
+#include <libaegisub/util.h>
 #include "ass_file.h"
 #include "ass_karaoke.h"
 #include "ass_style.h"
@@ -97,30 +101,29 @@ json::Object font_state(agi::Context *context) {
 json::Object export_formats(agi::Context *context) {
 	AssExporter exporter(context);
 	json::Array formats;
-	std::string const& selected = context->ass->Properties.export_filters;
+	std::vector<std::string> selected;
+	agi::Split(selected, context->ass->Properties.export_filters, '|');
 	for (auto const& name : exporter.GetAllFilterNames()) {
 		json::Object format;
 		format["name"] = name;
 		format["description"] = exporter.GetDescription(name);
-		bool checked = false;
-		if (selected.empty()) checked = true;
-		else {
-			std::vector<std::string> parts;
-			agi::Split(parts, selected, '|');
-			checked = std::find(parts.begin(), parts.end(), name) != parts.end();
-		}
-		format["checked"] = checked;
+		format["checked"] = std::find(selected.begin(), selected.end(), name) != selected.end();
+		format["framerate"] = dynamic_cast<AssTransformFramerateFilter *>(AssExportFilterChain::GetFilter(name)) != nullptr;
 		push(formats, std::move(format));
 	}
 	json::Object result;
 	result["formats"] = std::move(formats);
 	json::Array encodings;
-	for (auto const& name : agi::charset::GetEncodingsList<std::vector<std::string>>())
-		push(encodings, json::String(name));
+	auto const& names = agi::charset::GetEncodingsList<std::vector<std::string>>();
+	for (auto const& name : names) push(encodings, json::String(name));
 	result["encodings"] = std::move(encodings);
-	std::string encoding = context->ass->Properties.export_encoding;
-	if (encoding.empty()) encoding = "Unicode (UTF-8)";
-	result["encoding"] = encoding;
+	auto const& encoding = context->ass->Properties.export_encoding;
+	result["encoding"] = std::find(names.begin(), names.end(), encoding) == names.end() ? "Unicode (UTF-8)" : encoding;
+	auto const& timecodes = context->project->Timecodes();
+	auto provider = context->project->VideoProvider();
+	result["input_fps"] = provider ? provider->GetFPS().FPS() : (timecodes.IsLoaded() ? timecodes.FPS() : 23.976);
+	if (timecodes.IsLoaded()) result["video_fps"] = timecodes.FPS();
+	result["vfr"] = timecodes.IsVFR();
 	result["ok"] = true;
 	return result;
 }
@@ -323,20 +326,55 @@ json::Object kanji_apply(agi::Context *context, json::Object const& request) {
     return result;
 }
 
-json::Object font_collection(agi::Context *context) {
-	FontCollectorStatusCallback callback = [](std::string, int) {};
-	FontCollector collector(callback);
-	auto paths = collector.GetFontPaths(context->ass.get());
-	json::Array fonts;
-	for (auto const& path : paths) {
+json::Object font_collection(agi::Context *context, std::string const* destination = nullptr) {
+	json::Array diagnostics, fonts, errors, skipped;
+	FontCollector collector([&](std::string message, int level) {
+		if (level >= 2) push(diagnostics, std::move(message));
+	});
+	agi::fs::path directory;
+	std::error_code error;
+	if (destination) {
+		if (destination->empty() || destination->find('\0') != std::string::npos)
+			throw std::invalid_argument("字体保存目录无效");
+		directory = agi::fs::path(*destination);
+		std::filesystem::create_directories(directory, error);
+		if (error) throw std::runtime_error("无法创建字体保存目录 " + *destination + "：" + error.message());
+	}
+
+	int64_t copied = 0;
+	for (auto const& path : collector.GetFontPaths(context->ass.get())) {
+		auto size = std::filesystem::file_size(path, error);
+		if (error) {
+			push(errors, path.string() + "：" + error.message());
+			continue;
+		}
 		json::Object font;
 		font["path"] = path.string();
 		font["name"] = path.filename().string();
-		font["size"] = static_cast<int64_t>(std::filesystem::file_size(path.string()));
+		font["size"] = static_cast<int64_t>(size);
 		push(fonts, std::move(font));
+		if (!destination) continue;
+
+		auto target = directory / path.filename();
+		auto status = std::filesystem::symlink_status(target, error);
+		if (std::filesystem::is_symlink(status) || std::filesystem::is_regular_file(status))
+			push(skipped, path.string());
+		else if (std::filesystem::copy_file(path, target, std::filesystem::copy_options::none, error))
+			++copied;
+		else if (error == std::errc::file_exists && !std::filesystem::is_directory(status))
+			push(skipped, path.string());
+		else
+			push(errors, path.string() + "：" + error.message());
 	}
 	json::Object result;
 	result["fonts"] = std::move(fonts);
+	result["diagnostics"] = std::move(diagnostics);
+	result["errors"] = std::move(errors);
+	if (destination) {
+		result["copied"] = copied;
+		result["skipped"] = std::move(skipped);
+		result["destination"] = *destination;
+	}
 	result["ok"] = true;
 	return result;
 }
@@ -414,8 +452,7 @@ std::string Dialog(agi::Context *context, json::Object const& request) {
 		result["ok"] = true;
 	}
 	else if (action == "export_formats") result = export_formats(context);
-	else if (action == "export") {
-		std::string const& path = request.at("path");
+	else if (action == "export" || action == "export_selection") {
 		AssExporter exporter(context);
 		std::string filters;
 		for (auto const& value : static_cast<json::Array const&>(request.at("filters"))) {
@@ -424,9 +461,27 @@ std::string Dialog(agi::Context *context, json::Object const& request) {
 			if (!filters.empty()) filters += "|";
 			filters += name;
 		}
+		if (action == "export_selection") {
+			context->ass->Properties.export_filters = std::move(filters);
+			return R"({"ok":true})";
+		}
+		std::string const& path = request.at("path");
 		std::string const& encoding = request.at("encoding");
+		std::optional<ExportFramerate> rates;
+		if (auto it = request.find("framerate"); it != request.end()) {
+			auto const& settings = static_cast<json::Object const&>(it->second);
+			auto fps = [&](char const *key) {
+				double value;
+				if (!agi::util::try_parse(static_cast<json::String const&>(settings.at(key)), &value)
+					|| !(value > 0 && value <= 1000))
+					throw agi::InvalidInputException("帧率必须大于 0 且不超过 1000");
+				return value;
+			};
+			rates = ExportFramerate{fps("input"), {}, static_cast<json::Boolean const&>(settings.at("reverse"))};
+			if (!static_cast<json::Boolean const&>(settings.at("vfr"))) rates->output = fps("output");
+		}
 		try {
-			exporter.Export(path, encoding.c_str());
+			exporter.Export(path, encoding.c_str(), rates ? &*rates : nullptr);
 			context->ass->Properties.export_filters = filters;
 			context->ass->Properties.export_encoding = encoding;
 			result["ok"] = true;
@@ -443,19 +498,7 @@ std::string Dialog(agi::Context *context, json::Object const& request) {
     else if (action == "kanji_apply") result = kanji_apply(context, request);
 	else if (action == "font_copy") {
 		std::string const& destination = request.at("destination");
-		FontCollectorStatusCallback callback = [](std::string, int) {};
-		FontCollector collector(callback);
-		int64_t copied = 0;
-		std::error_code error;
-		std::filesystem::create_directories(destination, error);
-		for (auto const& path : collector.GetFontPaths(context->ass.get())) {
-			auto target = std::filesystem::path(destination) / path.filename();
-			std::filesystem::copy_file(path.string(), target, std::filesystem::copy_options::overwrite_existing, error);
-			if (!error) ++copied;
-		}
-		result["copied"] = copied;
-		result["destination"] = destination;
-		result["ok"] = true;
+		result = font_collection(context, &destination);
 	}
 	else throw std::invalid_argument("unknown dialog action");
 

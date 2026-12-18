@@ -59,6 +59,10 @@ std::string format_missing(std::string const& str) {
 }
 }
 
+void CollectionResult::AddMissing(int codepoint) {
+	icu::UnicodeString(codepoint).toUTF8String(missing);
+}
+
 FontCollector::FontCollector(FontCollectorStatusCallback status_callback)
 : status_callback(std::move(status_callback))
 , lister(this->status_callback)
@@ -184,10 +188,11 @@ void FontCollector::ProcessChunk(std::pair<StyleInfo, UsageData> const& style) {
 		if (res.fake_italic)
 			status_callback(fmt_tl("'%s' does not have an italic variant.\n", style.first.facename), 3);
 
-		if (res.missing.size()) {
-			if (res.missing.size() > 50)
-				status_callback(fmt_tl("'%s' is missing %d glyphs used.\n", style.first.facename, res.missing.size()), 2);
-			else if (res.missing.size() > 0)
+		if (!res.missing.empty()) {
+			auto count = icu::UnicodeString::fromUTF8(res.missing).countChar32();
+			if (count > 50)
+				status_callback(fmt_tl("'%s' is missing %d glyphs used.\n", style.first.facename, count), 2);
+			else
 				status_callback(fmt_tl("'%s' is missing the following glyphs used: %s\n", style.first.facename, format_missing(res.missing)), 2);
 			PrintUsage(style.second);
 			++missing_glyphs;

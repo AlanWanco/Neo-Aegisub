@@ -47,6 +47,47 @@ class Project(unittest.TestCase):
         self.assertEqual(self.texts(), TEXTS)
         self.addCleanup(self.request, 'notice_discard')
 
+    def test_ass_editor(self):
+        text = r'中文{\move(10,20,30,40,0,500)}A\N{\k20}歌'
+        def analyze(prefix):
+            return self.request('spelling', action='analyze', text=text, template=False,
+                                highlight=True, cursor=len(prefix.encode()))
+        result = analyze(text[:text.index('30')])
+        self.assertEqual(result['tip'][1], 'X2')
+        parts = [(text.encode()[a:b].decode(), kind) for a, b, kind in result['spans']]
+        self.assertIn(('move', 9), parts)
+        self.assertIn((r'\N', 12), parts)
+        self.assertIn(('k', 9), parts)
+        self.assertEqual(analyze(text[:text.index('500')])['tip'][1], 'End Time')
+        self.assertNotIn('tip', analyze(text))
+        self.assertEqual(self.texts(), TEXTS)
+
+    def test_vsfiltermod_editor(self):
+        def check(body, tag, marker, parameter):
+            text = '中文{' + body + '}字'
+            result = self.request('spelling', action='analyze', text=text, template=False,
+                                  highlight=True, cursor=len(text[:text.index(marker)].encode()))
+            spans = [(text.encode()[a:b].decode(), kind) for a, b, kind in result['spans']]
+            self.assertIn((tag, 9), spans)
+            self.assertEqual(result['tip'][1], parameter, body)
+            self.assertTrue(''.join(result['tip']).startswith('\\' + tag))
+
+        for channel in '1234':
+            for suffix, kind in [('vc', 'Colour'), ('va', 'Alpha')]:
+                tag = channel + suffix
+                check('\\t(0,500,\\' + tag + '(&H00&,&H11&,&H22&,&H33&))', tag, '&H22', kind + '3')
+            check('\\' + channel + r'img(C:\素材\花.png,12,34)\bord1', channel + 'img', '34', 'Y Offset')
+        check(r'\moves3(1,2,3,4,5,6,0,900)', 'moves3', '900', 'End Time')
+        check(r'\moves4(1,2,3,4,5,6,7,8)', 'moves4', '7', 'X4')
+        check(r'\mover(1,2,3,4,5,6,7,8)', 'mover', '8', 'Radius2')
+        check(r'\movevc(1,2,3,4)', 'movevc', '4', 'Y2')
+        check(r'\org(1,2,3,4,0,900)', 'org', '900', 'End Time')
+        check(r'\jitter(1,2,3,4,50,99)', 'jitter', '99', 'Seed')
+        check(r'\distort(1,2,3,4,5,6)', 'distort', '6', 'Y3')
+        check(r'\rndx2.5', 'rndx', '2.5', 'X Amplitude')
+        check(r'\rndsABCD', 'rnds', 'ABCD', 'Hex Seed')
+        check(r'\rDefault', 'r', 'Default', 'Style')
+
     def rows(self):
         return self.request('snapshot')['lines']
 
@@ -121,6 +162,49 @@ class Project(unittest.TestCase):
         commands = {item['name']: item for item in self.request('catalog')['commands']}
         self.assertEqual(commands['recent/subtitle/0']['label'], Path(output).name)
 
+    def test_font_collection(self):
+        faces = self.request('dialog', action='fonts')['fonts']
+        face = next((name for name in ('Arial', 'DejaVu Sans', 'Liberation Sans', 'Helvetica')
+                     if name in faces), None)
+        if not face:
+            face = next(name for name in faces if ',' not in name and not name.startswith('.'))
+        missing = 'AegisubMissingFont7ed40'
+        glyph = '\U000f1234'
+        script = Path.cwd() / '字体检查.ass'
+        script.write_text(
+            '[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\n'
+            f'Style: Default,{face},20,&HFFFFFF,&HFFFFFF,&H0,&H0,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n'
+            '[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,'
+            f'A{glyph}{{\\fn{missing}}}字\n', encoding='utf-8')
+        self.request('open', kind='subtitle', path=str(script))
+        scan = self.request('dialog', action='font_collect')
+        messages = ''.join(scan['diagnostics'])
+        self.assertIn(missing, messages)
+        self.assertIn(glyph, messages)
+        font, = scan['fonts']
+        folder = Path.cwd() / '收集 字体' / '复制'
+        target = folder / font['name']
+        args = dict(action='font_copy', destination=str(folder))
+        first = self.request('dialog', **args)
+        self.assertEqual(first['copied'], 1)
+        self.assertEqual(target.stat().st_size, font['size'])
+        target.write_bytes(b'keep')
+        repeat = self.request('dialog', **args)
+        self.assertEqual(repeat['copied'], 0)
+        self.assertEqual(repeat['skipped'], [font['path']])
+        self.assertEqual(target.read_bytes(), b'keep')
+        self.request('dialog', action='font_copy', destination=str(target), reject=True)
+        self.request('dialog', action='font_copy', destination='', reject=True)
+        target.unlink()
+        target.symlink_to(folder / '不存在')
+        self.assertEqual(self.request('dialog', **args)['skipped'], [font['path']])
+        self.assertFalse(target.exists())
+        target.unlink()
+        target.mkdir()
+        failed = self.request('dialog', **args)
+        self.assertEqual(failed['copied'], 0)
+        self.assertIn(font['path'], ''.join(failed['errors']))
+
     def test_style_preview_and_attachments(self):
         result = self.request('style_preview', fields={}, width='320', height='180')
         image = base64.b64decode(result['image'], validate=True)
@@ -138,6 +222,57 @@ class Project(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), b'keep')
         self.request('attachments', action='delete', **options)
         self.assertEqual(self.request('attachments', action='state')['items'], [])
+
+    def test_export_selection_and_encoding(self):
+        state = self.request('dialog', action='export_formats')
+        self.assertFalse(any(f['checked'] for f in state['formats']))
+        self.assertEqual(state['encoding'], 'Unicode (UTF-8)')
+        name = next(f['name'] for f in state['formats'] if f['framerate'])
+        self.request('dialog', action='export_selection', filters=[name])
+        selected = self.request('dialog', action='export_formats')['formats']
+        self.assertEqual([f['name'] for f in selected if f['checked']], [name])
+        output = Path.cwd() / '无滤镜.ass'
+        encoding = 'Unicode (UTF-16LE)'
+        self.request('dialog', action='export', filters=[], encoding=encoding, path=str(output))
+        self.assertIn(KARAOKE, output.read_text(encoding='utf-16-le'))
+        state = self.request('dialog', action='export_formats')
+        self.assertEqual(state['encoding'], encoding)
+        self.assertFalse(any(f['checked'] for f in state['formats']))
+
+    def test_export_framerate(self):
+        state = self.request('dialog', action='export_formats')
+        self.assertFalse(state['vfr'])
+        self.assertAlmostEqual(state['input_fps'], 23.976)
+        name = next(f['name'] for f in state['formats'] if f['framerate'])
+        output = Path.cwd() / '变速.ass'
+        options = dict(action='export', path=str(output), filters=[name], encoding=state['encoding'])
+        rates = dict(input='20', output='40', vfr=False, reverse=False)
+        for invalid in (dict(input='0'), dict(output='bad'), dict(vfr=True)):
+            self.request('dialog', **options, framerate={**rates, **invalid}, reject=True)
+        self.assertFalse(output.exists())
+
+        def convert(start, end):
+            self.request('dialog', **options, framerate=rates)
+            text = output.read_text(encoding='utf-8-sig')
+            self.assertIn(f'Dialogue: 0,0:00:{start},0:00:{end},', text)
+            self.assertEqual(self.rows()[0]['start'], 1000)
+            self.assertEqual(self.texts(), TEXTS)
+            return text
+
+        # wx maps frames in the output timebase back to the input timebase.
+        self.assertIn(r'{\k40}歌{\kf60}詞', convert('02.00', '03.80'))
+        rates['reverse'] = True
+        self.assertIn(r'{\k10}歌{\kf15}詞', convert('00.50', '00.95'))
+        timecodes = Path.cwd() / '导出时间码.txt'
+        stamps = [*range(0, 1000, 100), *range(1000, 7001, 50)]
+        timecodes.write_text('# timecode format v2\n' + '\n'.join(map(str, stamps)) + '\n')
+        self.request('open', kind='timecodes', path=str(timecodes))
+        self.addCleanup(self.request, 'command', name='timecode/close')
+        self.assertTrue(self.request('dialog', action='export_formats')['vfr'])
+        rates.update(vfr=True, output='', reverse=False)
+        convert('00.50', '01.40')
+        rates['reverse'] = True
+        convert('01.50', '02.40')
 
     def test_resample_drawing(self):
         args = dict(action='apply', source_x=320, source_y=180, dest_x=640, dest_y=360,
@@ -175,6 +310,7 @@ def main():
     parser.add_argument('--lua-tree', type=Path, help='LuaRocks tree with busted for Lua 5.1 if Meson did not register automation')
     parser.add_argument('--bridge', help=argparse.SUPPRESS)
     parser.add_argument('--token', help=argparse.SUPPRESS)
+    parser.add_argument('--host', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.bridge:
         host, port = args.bridge.rsplit(':', 1)

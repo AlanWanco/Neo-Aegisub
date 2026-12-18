@@ -1080,7 +1080,7 @@ impl AudioPanel {
         appearance: &crate::Appearance,
         height: f32,
         focused: bool,
-        line_text: &str,
+        line: Option<&crate::Line>,
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement {
         let mut controls = div()
@@ -1778,6 +1778,34 @@ impl AudioPanel {
             // here costs a whole line of waveform.
             String::new()
         };
+        let palette = crate::workspace_theme::Palette::current(cx);
+        let mut cue = div().h_flex().items_center().gap_2().flex_1().min_w_0();
+        if let Some(line) = line {
+            let label = match (line.style.trim(), line.actor.trim()) {
+                (name, "") | ("", name) => name.to_owned(),
+                (style, actor) => format!("{style} / {actor}"),
+            };
+            if !label.is_empty() {
+                cue = cue.child(
+                    div()
+                        .max_w(relative(0.45))
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(palette.accent)
+                        .child(label),
+                );
+            }
+            cue = cue.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(palette.muted)
+                    .child(line.text.clone()),
+            );
+        }
         let title_row = div()
             .h_flex()
             .items_center()
@@ -1791,18 +1819,7 @@ impl AudioPanel {
                     .font_semibold()
                     .child("音频波形"),
             )
-            // The line being timed, in the same plain form as the editor's
-            // "show original" line: raw text with its tags, one ellipsised
-            // line, so it reads as the script rather than as a rendered cue.
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(crate::workspace_theme::Palette::current(cx).muted)
-                    .child(line_text.to_string()),
-            )
+            .child(cue)
             .child(
                 div()
                     .flex_shrink_0()

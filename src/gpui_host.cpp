@@ -113,14 +113,13 @@ std::filesystem::path ExecutablePath(char const *argv0) {
 
 /// The frontend sits next to the host in an installed bundle and under
 /// gpui-prototype/target/release in a checkout.
-std::filesystem::path FrontendPath(char const *argv0) {
+std::filesystem::path FrontendPath(std::filesystem::path const& executable) {
 	std::string const name =
 #if defined(_WIN32)
 		"aegisub-gpui-prototype.exe";
 #else
 		"aegisub-gpui-prototype";
 #endif
-	auto const executable = ExecutablePath(argv0);
 	if (!executable.empty()) {
 		auto sibling = executable.parent_path() / name;
 		if (std::filesystem::exists(sibling)) return sibling;
@@ -335,7 +334,8 @@ int Run(char const *argv0, std::vector<std::string> const& files) {
 		return 1;
 	}
 
-	auto frontend = FrontendPath(argv0);
+	auto const executable = ExecutablePath(argv0);
+	auto frontend = FrontendPath(executable);
 	if (frontend.empty()) {
 		std::fprintf(stderr, "gpui-host: aegisub-gpui-prototype not found\n");
 		return 1;
@@ -344,7 +344,12 @@ int Run(char const *argv0, std::vector<std::string> const& files) {
 	auto const endpoint = bridge->Endpoint();
 	auto const token = bridge->Token();
 	ChildProcess child;
-	if (!child.Spawn(frontend, {"--bridge", endpoint, "--token", token})) {
+#if defined(_WIN32)
+	auto host = agi::charset::ConvertW(executable.native());
+#else
+	auto const& host = executable.native();
+#endif
+	if (!child.Spawn(frontend, {"--bridge", endpoint, "--token", token, "--host", host})) {
 		std::fprintf(stderr, "gpui-host: could not launch %s\n", frontend.string().c_str());
 		return 1;
 	}

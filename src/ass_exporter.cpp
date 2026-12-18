@@ -36,6 +36,7 @@
 
 #include "ass_export_filter.h"
 #include "ass_file.h"
+#include "export_framerate.h"
 #include "include/aegisub/context.h"
 #include "project.h"
 #include "subtitle_format.h"
@@ -58,12 +59,14 @@ std::vector<std::string> AssExporter::GetAllFilterNames() const {
 	return names;
 }
 
-void AssExporter::Export(agi::fs::path const& filename, const char *charset) {
+void AssExporter::Export(agi::fs::path const& filename, const char *charset, ExportFramerate const *framerate) {
 	AssFile subs(*c->ass);
 	subs.Properties.automation_settings = c->ass->Properties.automation_settings;
 
 	for (auto filter : filters) {
-		filter->LoadSettings(true, c);
+		auto transform = dynamic_cast<AssTransformFramerateFilter *>(filter);
+		if (transform && framerate) transform->LoadSettings(*framerate, c);
+		else filter->LoadSettings(true, c);
 		filter->ProcessSubs(&subs);
 	}
 

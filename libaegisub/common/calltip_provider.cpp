@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 namespace {
 struct proto_lit {
@@ -43,6 +44,7 @@ const proto_lit proto_1[] = {
 	{"t", "\\t(Start Time,End Time,Tags)"},
 	{"t", "\\t(Start Time,End Time,Acceleration,Tags)"},
 	{"u", "\\u1/0"},
+	{"z", "\\zDepth"},
 	{nullptr, nullptr}
 };
 
@@ -63,23 +65,46 @@ const proto_lit proto_2[] = {
 	{"fs", "\\fsFont Size"},
 	{"kf", "\\kfDuration"},
 	{"ko", "\\koDuration"},
+	{"kt", "\\ktStart Time"},
 	{nullptr, nullptr}
 };
 
 const proto_lit proto_3[] = {
+	{"1va", "\\1va(Alpha1,Alpha2,Alpha3,Alpha4)"},
+	{"1vc", "\\1vc(Colour1,Colour2,Colour3,Colour4)"},
+	{"2va", "\\2va(Alpha1,Alpha2,Alpha3,Alpha4)"},
+	{"2vc", "\\2vc(Colour1,Colour2,Colour3,Colour4)"},
+	{"3va", "\\3va(Alpha1,Alpha2,Alpha3,Alpha4)"},
+	{"3vc", "\\3vc(Colour1,Colour2,Colour3,Colour4)"},
+	{"4va", "\\4va(Alpha1,Alpha2,Alpha3,Alpha4)"},
+	{"4vc", "\\4vc(Colour1,Colour2,Colour3,Colour4)"},
 	{"fax", "\\faxFactor"},
 	{"fay", "\\fayFactor"},
+	{"frs", "\\frsAngle"},
 	{"frx", "\\frxAngle"},
 	{"fry", "\\fryAngle"},
 	{"frz", "\\frzAngle"},
+	{"fsc", "\\fscScale"},
 	{"fsp", "\\fspSpacing"},
 	{"org", "\\org(X,Y)"},
+	{"org", "\\org(X1,Y1,X2,Y2)"},
+	{"org", "\\org(X1,Y1,X2,Y2,Start Time,End Time)"},
 	{"pbo", "\\pboOffset"},
 	{"pos", "\\pos(X,Y)"},
+	{"pos", "\\pos(X,Y,Z)"},
+	{"rnd", "\\rndAmplitude"},
 	{nullptr, nullptr}
 };
 
 const proto_lit proto_4[] = {
+	{"1img", "\\1img(File)"},
+	{"1img", "\\1img(File,X Offset,Y Offset)"},
+	{"2img", "\\2img(File)"},
+	{"2img", "\\2img(File,X Offset,Y Offset)"},
+	{"3img", "\\3img(File)"},
+	{"3img", "\\3img(File,X Offset,Y Offset)"},
+	{"4img", "\\4img(File)"},
+	{"4img", "\\4img(File,X Offset,Y Offset)"},
 	{"blur", "\\blurStrength"},
 	{"bord", "\\bordWidth"},
 	{"clip", "\\clip(Command)"},
@@ -89,8 +114,13 @@ const proto_lit proto_4[] = {
 	{"fade", "\\fade(Start Alpha,Middle Alpha,End Alpha,Start In,End In,Start Out,End Out)"},
 	{"fscx", "\\fscxScale"},
 	{"fscy", "\\fscyScale"},
+	{"fsvp", "\\fsvpVertical Spacing"},
 	{"move", "\\move(X1,Y1,X2,Y2)"},
 	{"move", "\\move(X1,Y1,X2,Y2,Start Time,End Time)"},
+	{"rnds", "\\rndsHex Seed"},
+	{"rndx", "\\rndxX Amplitude"},
+	{"rndy", "\\rndyY Amplitude"},
+	{"rndz", "\\rndzZ Amplitude"},
 	{"shad", "\\shadDepth"},
 	{nullptr, nullptr}
 };
@@ -100,6 +130,8 @@ const proto_lit proto_5[] = {
 	{"iclip", "\\iclip(Command)"},
 	{"iclip", "\\iclip(Scale,Command)"},
 	{"iclip", "\\iclip(X1,Y1,X2,Y2)"},
+	{"mover", "\\mover(X1,Y1,X2,Y2,Angle1,Angle2,Radius1,Radius2)"},
+	{"mover", "\\mover(X1,Y1,X2,Y2,Angle1,Angle2,Radius1,Radius2,Start Time,End Time)"},
 	{"xbord", "\\xbordWidth"},
 	{"xshad", "\\xshadDepth"},
 	{"ybord", "\\ybordWidth"},
@@ -107,7 +139,26 @@ const proto_lit proto_5[] = {
 	{nullptr, nullptr}
 };
 
-const proto_lit *all_protos[] = {proto_1, proto_2, proto_3, proto_4, proto_5};
+const proto_lit proto_6[] = {
+	{"jitter", "\\jitter(Left,Right,Up,Down)"},
+	{"jitter", "\\jitter(Left,Right,Up,Down,Period)"},
+	{"jitter", "\\jitter(Left,Right,Up,Down,Period,Seed)"},
+	{"moves3", "\\moves3(X1,Y1,X2,Y2,X3,Y3)"},
+	{"moves3", "\\moves3(X1,Y1,X2,Y2,X3,Y3,Start Time,End Time)"},
+	{"moves4", "\\moves4(X1,Y1,X2,Y2,X3,Y3,X4,Y4)"},
+	{"moves4", "\\moves4(X1,Y1,X2,Y2,X3,Y3,X4,Y4,Start Time,End Time)"},
+	{"movevc", "\\movevc(X,Y)"},
+	{"movevc", "\\movevc(X1,Y1,X2,Y2)"},
+	{"movevc", "\\movevc(X1,Y1,X2,Y2,Start Time,End Time)"},
+	{nullptr, nullptr}
+};
+
+const proto_lit proto_7[] = {
+	{"distort", "\\distort(X1,Y1,X2,Y2,X3,Y3)"},
+	{nullptr, nullptr}
+};
+
+const proto_lit *all_protos[] = {proto_1, proto_2, proto_3, proto_4, proto_5, proto_6, proto_7};
 }
 
 namespace agi {
@@ -147,8 +198,7 @@ Calltip GetCalltip(std::vector<ass::DialogueToken> const& tokens, std::string co
 		tag_name_start += tokens[i].length;
 	size_t tag_name_length = tokens[tag_name_idx].length;
 
-	// No tags exist with length over five
-	if (tag_name_length > 5)
+	if (tag_name_length > std::size(all_protos))
 		return ret;
 
 	auto valid = [&](const proto_lit *it) {
@@ -167,11 +217,12 @@ Calltip GetCalltip(std::vector<ass::DialogueToken> const& tokens, std::string co
 	// and pick the one with the least args >= current arg count
 	if (valid(proto + 1)) {
 		size_t args = commas + 1;
-		for (size_t i = idx + 1; i < tokens.size(); ++i) {
+		for (size_t i = idx; i < tokens.size(); ++i) {
 			int type = tokens[i].type;
 			if (type == dt::ARG_SEP)
 				++args;
-			else if (type != dt::ARG && type != dt::WHITESPACE)
+			else if (type != dt::ARG && type != dt::WHITESPACE && type != dt::OPEN_PAREN
+				&& type != dt::KARAOKE_VARIABLE && type != dt::KARAOKE_TEMPLATE)
 				break;
 		}
 

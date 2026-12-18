@@ -319,7 +319,12 @@ impl Workspace {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn update_native_video(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.native_visible = false;
-        if !self.snapshot.video || self.snapshot.video_path.is_empty() || self.video_popped {
+        // Only the host's DummyVideoProvider understands synthetic ?dummy: paths.
+        if !self.snapshot.video
+            || self.snapshot.video_path.is_empty()
+            || self.snapshot.video_path.starts_with("?dummy:")
+            || self.video_popped
+        {
             self.mpv_surface = None;
             return;
         }
@@ -865,18 +870,6 @@ impl Workspace {
             ));
         }
         area
-    }
-
-    /// Raw text of the line being timed, tags and all: the audio strip shows it
-    /// the way the editor's "show original" line does, so the strip reads as
-    /// part of the script rather than as a rendered cue.
-    pub(super) fn timed_line_text(&self) -> String {
-        self.snapshot
-            .lines
-            .iter()
-            .find(|line| line.id == self.selected_line)
-            .map(|line| line.text.clone())
-            .unwrap_or_default()
     }
 
     fn hold_screenshot_button(&mut self, window: &Window, cx: &mut Context<Self>) {
