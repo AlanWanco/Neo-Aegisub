@@ -141,6 +141,11 @@ impl Workspace {
         }
         self.last_state_sig = Some(snapshot.state_signature());
         self.autocommit_timing = None;
+        if self.detached == Some(Panel::Video)
+            && (self.snapshot.file != snapshot.file || self.snapshot.video_path != snapshot.video_path)
+        {
+            self.video_title_dirty = true;
+        }
         self.snapshot = snapshot;
         self.audio.sync_playback(&self.snapshot.audio, cx);
         if self.audio.follow_playback(&self.snapshot.audio) {

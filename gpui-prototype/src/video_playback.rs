@@ -2,6 +2,23 @@ use super::*;
 use anyhow::Context as _;
 
 impl Workspace {
+    pub(super) fn show_video_window(&mut self, cx: &mut Context<Self>) {
+        if self.detached == Some(Panel::Video) {
+            return;
+        }
+        match focus_or_open_panel_window(cx, self.bridge.clone(), Panel::Video) {
+            Ok(_) => {
+                self.video_popped = true;
+                self.status = "视频画面已在独立窗口".to_owned();
+            }
+            Err(error) => {
+                self.video_popped = false;
+                self.status = format!("无法打开视频窗口：{error}");
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn flush_video_seek(&mut self, cx: &mut Context<Self>) {
         // One seek at a time. A seek restarts the decoder at the previous
         // keyframe, so issuing the next one while the last is still running
@@ -1154,9 +1171,7 @@ impl Workspace {
                             .font_semibold()
                             .when(!popped, |title| {
                                 title.cursor_pointer().on_click(cx.listener(|view, _, _, cx| {
-                                    view.open_tool(Panel::Video, cx, |_, _| {});
-                                    view.video_popped = true;
-                                    cx.notify();
+                                    view.show_video_window(cx);
                                 }))
                             })
                             .child(if popped { "视频" } else { "视频预览" }),

@@ -1574,6 +1574,7 @@ struct Workspace {
     /// The picture lives in its own window; the embedded card is hidden until
     /// that window closes again.
     video_popped: bool,
+    video_title_dirty: bool,
     /// The file whose native libmpv surface could not be created. mpv is the
     /// renderer on macOS and Windows; this only stops it retrying one bad file.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1912,6 +1913,7 @@ impl Workspace {
             show_audio: true,
             show_video: true,
             video_popped: false,
+            video_title_dirty: false,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_failed: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

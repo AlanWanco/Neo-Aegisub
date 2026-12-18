@@ -178,14 +178,7 @@ impl Workspace {
                     return;
                 }
                 Some("video/detach") => {
-                    if self.video_popped {
-                        self.status = "视频画面已在独立窗口".to_owned();
-                    } else {
-                        self.open_tool(Panel::Video, cx, |_, _| {});
-                        self.video_popped = true;
-                        self.status = "视频画面已移到独立窗口".to_owned();
-                    }
-                    cx.notify();
+                    self.show_video_window(cx);
                     return;
                 }
                 Some("audio/open") => {

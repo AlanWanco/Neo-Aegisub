@@ -438,6 +438,18 @@ impl Render for Workspace {
         } else if self.active_panel == Panel::Video {
             // The popped-out preview owns the whole window: picture, readout and
             // transport, with the same view state the embedded card uses.
+            if std::mem::take(&mut self.video_title_dirty) {
+                let mut title = String::from("Neo Aegisub · 视频");
+                for path in [&self.snapshot.file, &self.snapshot.video_path] {
+                    if !path.starts_with("?dummy:") {
+                        if let Some(name) = std::path::Path::new(path).file_name() {
+                            title.push_str(" · ");
+                            title.push_str(&name.to_string_lossy());
+                        }
+                    }
+                }
+                window.set_window_title(&title);
+            }
             body = body.child(self.render_player(window, true, true, cx));
         } else if self.active_panel == Panel::Visual {
             body = body.child(

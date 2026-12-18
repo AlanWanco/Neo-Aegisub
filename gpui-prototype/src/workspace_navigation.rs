@@ -76,6 +76,18 @@ impl Workspace {
                     .ghost()
                     .on_click(cx.listener(|view, _, _, cx| view.pick_file("video", cx))),
             )
+            .when(self.video_popped, |bar| {
+                bar.child(
+                    Button::new("raise-video-window")
+                        .small()
+                        .ghost()
+                        .rounded_full()
+                        .icon(Panel::Video.icon())
+                        .label("显示小窗")
+                        .tooltip("恢复并置前当前项目的视频窗口")
+                        .on_click(cx.listener(|view, _, _, cx| view.show_video_window(cx))),
+                )
+            })
             .child(
                 div()
                     .ml_2()
