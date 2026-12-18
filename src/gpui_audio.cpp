@@ -59,12 +59,13 @@ class StyleRanges final : public AudioRenderingStyleRanges {
 public:
 	json::Array ranges;
 
-	void AddRange(int start, int end, AudioRenderingStyle style) override {
+	void AddRange(int start, int end, AudioRenderingStyle style, int row) override {
 		if (style != AudioStyle_Inactive && style != AudioStyle_Selected) return;
 		json::Object range;
 		range["start"] = start;
 		range["end"] = end;
 		range["selected"] = style == AudioStyle_Selected;
+		if (row >= 0) range["row"] = row;
 		ranges.emplace_back(std::move(range));
 	}
 };

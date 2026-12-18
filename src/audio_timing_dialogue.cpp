@@ -206,7 +206,7 @@ public:
 	/// Add this line's style to the style ranges
 	void GetStyleRange(AudioRenderingStyleRanges *ranges) const
 	{
-		ranges->AddRange(*left_marker, *right_marker, style);
+		ranges->AddRange(*left_marker, *right_marker, style, line ? line->Row : -1);
 	}
 
 	/// Get this line's markers

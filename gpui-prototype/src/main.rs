@@ -924,6 +924,72 @@ fn pretty_key(key: &str) -> String {
     out
 }
 
+impl Workspace {
+    fn choose_line_style(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.property_inputs["style"].update(cx, |state, cx| {
+            state.set_value(name, window, cx);
+        });
+        self.properties_dirty = true;
+        self.commit_properties(cx);
+        cx.notify();
+    }
+
+    fn scroll_line_style(
+        &mut self,
+        event: &gpui_kit::ScrollWheelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_line < 0
+            || self.snapshot.styles.is_empty()
+            || !self.notices.is_empty()
+            || self.snapshot.progress.is_some()
+            || self.host_dialog.is_some()
+            || self.color_dialog.is_some()
+            || self.script_dialog.is_some()
+            || gpui_kit::base::GlobalState::is_in_deferred_context(cx)
+        {
+            self.style_scroll = None;
+            return;
+        }
+        let (x, y) = match event.delta {
+            gpui_kit::ScrollDelta::Lines(d) => (d.x, d.y),
+            gpui_kit::ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+        };
+        if y.abs() <= x.abs() {
+            return;
+        }
+        cx.stop_propagation();
+        if matches!(event.delta, gpui_kit::ScrollDelta::Pixels(_)) {
+            let now = Instant::now();
+            let total = match self.style_scroll {
+                Some((last, value))
+                    if now.duration_since(last) < Duration::from_millis(200)
+                        && value.signum() == y.signum() =>
+                {
+                    value + y
+                }
+                _ => y,
+            };
+            if total.abs() < 32. {
+                self.style_scroll = Some((now, total));
+                return;
+            }
+        }
+        self.style_scroll = None;
+        let styles = &self.snapshot.styles;
+        let current = self.property_inputs["style"].read(cx).value();
+        let next = match styles.iter().position(|s| s.as_str() == current.as_ref()) {
+            Some(index) if y > 0. => index.checked_sub(1),
+            Some(index) => Some(index + 1),
+            None => Some(0),
+        };
+        if let Some(name) = next.and_then(|index| styles.get(index)) {
+            self.choose_line_style(name.clone(), window, cx);
+        }
+    }
+}
+
 /// Style, actor, layer and effect sit under the edit box, where Aegisub puts
 /// them: they describe the line being typed, not its timing.
 fn line_field_row(
@@ -975,16 +1041,8 @@ fn line_field_row(
                                 let target = weak.clone();
                                 menu = menu.item(PopupMenuItem::new(choice.clone()).on_click(
                                     move |_, window, cx| {
-                                        let choice = choice.clone();
                                         let _ = target.update(cx, |view, cx| {
-                                            if let Some(input) = view.property_inputs.get("style") {
-                                                input.update(cx, |state, cx| {
-                                                    state.set_value(choice.clone(), window, cx);
-                                                });
-                                            }
-                                            view.properties_dirty = true;
-                                            view.commit_properties(cx);
-                                            cx.notify();
+                                            view.choose_line_style(choice.clone(), window, cx);
                                         });
                                     },
                                 ));
@@ -997,7 +1055,14 @@ fn line_field_row(
                         .gap_1p5()
                         .w_full()
                         .min_w_0()
-                        .child(div().flex_1().min_w_0().child(select))
+                        .child(
+                            div()
+                                .id("editor-style-wheel")
+                                .flex_1()
+                                .min_w_0()
+                                .on_scroll_wheel(cx.listener(Workspace::scroll_line_style))
+                                .child(select),
+                        )
                         .child(
                             Button::new("editor-style-manager")
                                 .ghost()
@@ -1472,6 +1537,7 @@ struct Workspace {
     spelling: SpellingPanel,
     property_inputs: BTreeMap<&'static str, Entity<InputState>>,
     properties_dirty: bool,
+    style_scroll: Option<(Instant, f32)>,
     /// 边距/图层/效果 这一排低频字段是否展开。
     properties_more: bool,
     /// 视图菜单里的容器开关：字幕区始终在，音频条和视频预览各自可选。
@@ -1812,6 +1878,7 @@ impl Workspace {
             spelling,
             property_inputs,
             properties_dirty: false,
+            style_scroll: None,
             properties_more: false,
             show_audio: true,
             show_video: true,

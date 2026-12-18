@@ -114,6 +114,7 @@ pub struct AudioState {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AudioRange {
+    pub row: Option<usize>,
     pub start: i64,
     pub end: i64,
     pub selected: bool,
@@ -443,6 +444,115 @@ impl OptimisticDrag {
     }
 }
 
+fn cue_label(line: &crate::Line) -> String {
+    match (line.style.trim(), line.actor.trim()) {
+        (name, "") | ("", name) => name.to_owned(),
+        (style, actor) => format!("{style} / {actor}"),
+    }
+}
+
+// Reserve space only for handles that actually intersect the viewport.
+fn cue_slot(start: f32, end: f32, width: f32) -> Option<(f32, f32, bool)> {
+    if end <= 0. || start >= width || end <= start {
+        return None;
+    }
+    let left = if start >= 0. { start + 8. } else { 0. };
+    let right = if end <= width { end - 8. } else { width };
+    (right - left >= 22.).then_some((left, right, start < 0. && end <= width))
+}
+
+#[derive(Default)]
+struct CueMotion {
+    target: Option<f32>,
+    offset: f32,
+    since: Option<Instant>,
+}
+
+impl CueMotion {
+    fn position(&mut self, x: f32, now: Instant, immediate: bool) -> f32 {
+        let old = self.target.replace(x).unwrap_or(x);
+        let remaining = self.since.map_or(0., |start| {
+            (1. - now.duration_since(start).as_secs_f32() / 0.15)
+                .max(0.)
+                .powi(3)
+        });
+        let current = old + self.offset * remaining;
+        if immediate || (current - x).abs() < 0.5 {
+            self.since = None;
+            return x;
+        }
+        if old != x {
+            self.offset = (current - x).clamp(-32., 32.);
+            self.since = Some(now);
+            return x + self.offset;
+        }
+        current
+    }
+}
+
+struct WaveCue {
+    id: i64,
+    times: (i64, i64),
+    label: Entity<CueLabel>,
+    motion: CueMotion,
+}
+
+// The cursor ticks during playback and hover. Reuse the label's painted text
+// until its content, clipping bounds or alignment changes.
+struct CueLabel {
+    style: gpui_kit::SharedString,
+    actor: gpui_kit::SharedString,
+    text: gpui_kit::SharedString,
+    active: bool,
+    available: f32,
+    align_end: bool,
+}
+
+impl Render for CueLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let available = self.available;
+        let has_actor = !self.actor.is_empty() && available >= 56.;
+        let has_style = !self.style.is_empty() && available >= if has_actor { 104. } else { 56. };
+        let actor_max = (available - 8.) * if has_style { 0.25 } else { 0.45 };
+        let style_max = (available - 8.) * if has_actor { 0.36 } else { 0.45 };
+        let metadata = |value: &gpui_kit::SharedString, limit| {
+            div()
+                .flex_shrink_0()
+                .max_w(px(limit))
+                .truncate()
+                .text_color(rgb(if self.active { 0xaed5ff } else { 0xe5c78b }))
+                .child(value.clone())
+        };
+        div()
+            .w(px(available))
+            .h_flex()
+            .when(self.align_end, |row| row.justify_end())
+            .child(
+                div()
+                    .max_w(px(available))
+                    .min_w_0()
+                    .h_flex()
+                    .gap(px(4.))
+                    .px(px(4.))
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(if self.active { 0xffffff } else { 0xffe8b2 }))
+                    .bg(gpui_kit::rgba(0x101519cc))
+                    .rounded(px(3.))
+                    .children(has_style.then(|| metadata(&self.style, style_max)))
+                    .children(has_actor.then(|| metadata(&self.actor, actor_max)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(self.align_end, |text| text.text_ellipsis_start())
+                            .child(self.text.clone()),
+                    ),
+            )
+    }
+}
+
 /// Mounted beside the cached workspace, so playback cursor ticks, hover pointer
 /// movement, and active boundary drags never invalidate the workspace subtree.
 /// Bounds are measured by the waveform canvas in window coordinates.
@@ -463,7 +573,8 @@ pub struct AudioCursor {
     dragging: bool,
     hover_x: Option<Pixels>,
     cursor_time: bool,
-    subtitle: Option<(gpui_kit::SharedString, gpui_kit::SharedString)>,
+    cues: Vec<WaveCue>,
+    cue_viewport: Option<(i64, i64, Pixels)>,
 }
 
 impl Render for AudioCursor {
@@ -608,42 +719,73 @@ impl Render for AudioCursor {
         )
         .absolute()
         .inset_0();
-        let subtitle = self.subtitle.as_ref().and_then(|(label, text)| {
-            let (start, end) = selection?;
-            let region = *self.bounds.borrow();
-            let width = f32::from(region.size.width);
-            let x = |ms: i64| (ms - view_start) as f32 / span as f32 * width;
-            let left = (x(start) + 8.).max(0.);
-            let right = (x(end) - 8.).min(width);
-            if right - left < 22. || region.size.height < px(20.) {
-                return None;
+        let region = *self.bounds.borrow();
+        let width = f32::from(region.size.width);
+        let x = |ms: i64| (ms - view_start) as f32 / span as f32 * width;
+        let now = Instant::now();
+        let mut subtitles = div()
+            .absolute()
+            .left(region.left())
+            .top(region.top() + px(3.))
+            .w(region.size.width)
+            .h(px(16.))
+            .overflow_hidden();
+        let mut has_subtitle = false;
+        let viewport = (view_start, span, region.size.width);
+        let moved = self.cue_viewport.replace(viewport) != Some(viewport);
+        // Paint the active cue last so overlapping neighbours cannot hide it.
+        for (index, cue) in self.cues.iter_mut().enumerate().rev() {
+            let active = index == 0;
+            let (start, end) = if active {
+                selection.unwrap_or(cue.times)
+            } else {
+                cue.times
+            };
+            let Some((left, right, align_end)) = cue_slot(x(start), x(end), width) else {
+                cue.motion = CueMotion::default();
+                continue;
+            };
+            if region.size.height < px(20.) {
+                break;
             }
-            Some(
+            let available = right - left;
+            let label = cue.label.read(cx);
+            let flipped = label.align_end != align_end;
+            if flipped || label.available != available {
+                cue.label.update(cx, |label, cx| {
+                    label.available = available;
+                    label.align_end = align_end;
+                    if flipped {
+                        cx.notify();
+                    }
+                });
+            }
+            // Only interpolate a cue change within a stationary viewport.
+            let pos = cue
+                .motion
+                .position(left, now, moved || dragging || align_end || flipped);
+            if cue.motion.since.is_some() {
+                window.request_animation_frame();
+            }
+            has_subtitle = true;
+            subtitles = subtitles.child(
                 div()
                     .absolute()
-                    .top(region.top() + px(3.))
-                    .left(region.left() + px(left))
-                    .max_w(px(right - left))
-                    .h_flex()
-                    .gap_1()
-                    .px_1()
+                    .left(px(left))
+                    .w(px(available))
+                    .h_full()
                     .overflow_hidden()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .text_color(rgb(0xffffff))
-                    .bg(gpui_kit::rgba(0x101519cc))
-                    .rounded(px(3.))
-                    .children((!label.is_empty()).then(|| {
-                        div()
-                            .max_w(px((right - left - 8.) * 0.45))
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(0xaed5ff))
-                            .child(label.clone())
-                    }))
-                    .child(div().min_w_0().truncate().child(text.clone())),
-            )
-        });
+                    .child(
+                        cue.label.clone().cached(
+                            gpui_kit::StyleRefinement::default()
+                                .absolute()
+                                .left(px(pos - left))
+                                .w(px(available))
+                                .h(px(16.)),
+                        ),
+                    ),
+            );
+        }
         let time_badge = if self.loaded && !self.dragging && self.cursor_time {
             self.hover_x.and_then(|hover_x| {
                 let region = *self.bounds.borrow();
@@ -659,7 +801,7 @@ impl Render for AudioCursor {
                 Some(
                     div()
                         .absolute()
-                        .top(if subtitle.is_some() && region.size.height >= px(40.) {
+                        .top(if has_subtitle && region.size.height >= px(40.) {
                             region.bottom() - px(19.)
                         } else {
                             region.top() + px(2.)
@@ -688,7 +830,7 @@ impl Render for AudioCursor {
             .absolute()
             .inset_0()
             .child(overlay_canvas)
-            .children(subtitle)
+            .children(has_subtitle.then_some(subtitles))
             .children(time_badge)
             .into_any_element()
     }
@@ -807,7 +949,8 @@ impl AudioPanel {
             dragging: false,
             hover_x: None,
             cursor_time: false,
-            subtitle: None,
+            cues: Vec::new(),
+            cue_viewport: None,
         }));
         panel
     }
@@ -928,7 +1071,8 @@ impl AudioPanel {
     fn sync_overlay(
         &self,
         state: &AudioState,
-        subtitle: Option<(&str, &str)>,
+        line: Option<&crate::Line>,
+        lines: &[crate::Line],
         appearance: &crate::Appearance,
         cx: &mut Context<Workspace>,
     ) {
@@ -950,15 +1094,74 @@ impl AudioPanel {
                 } else {
                     None
                 };
-                let text_changed = cursor
-                    .subtitle
-                    .as_ref()
-                    .map(|(label, text)| (&**label, &**text))
-                    != subtitle;
-                if text_changed {
-                    cursor.subtitle = subtitle
-                        .map(|(label, text)| (label.to_owned().into(), text.to_owned().into()));
+                let mut count = 0;
+                let mut text_changed = false;
+                if let Some(active) = line.filter(|_| state.loaded && state.subtitle_text) {
+                    let neighbours = state.ranges.iter().filter_map(|range| {
+                        if range.selected
+                            || range.end <= self.view_start
+                            || range.start >= self.view_start + self.span
+                        {
+                            return None;
+                        }
+                        Some((lines.get(range.row?)?, (range.start, range.end)))
+                    });
+                    for (line, times) in
+                        std::iter::once((active, (state.start, state.end))).chain(neighbours)
+                    {
+                        if let Some(cue) = cursor.cues.get_mut(count).filter(|c| c.id == line.id) {
+                            if cue.times != times {
+                                cue.times = times;
+                                text_changed = true;
+                            }
+                            let label = cue.label.read(cx);
+                            if label.text.as_ref() != line.text.as_str()
+                                || label.style.as_ref() != line.style.trim()
+                                || label.actor.as_ref() != line.actor.trim()
+                            {
+                                cue.label.update(cx, |label, cx| {
+                                    if label.text.as_ref() != line.text.as_str() {
+                                        label.text = line.text.clone().into();
+                                    }
+                                    if label.style.as_ref() != line.style.trim() {
+                                        label.style = line.style.trim().to_owned().into();
+                                    }
+                                    if label.actor.as_ref() != line.actor.trim() {
+                                        label.actor = line.actor.trim().to_owned().into();
+                                    }
+                                    cx.notify();
+                                });
+                                text_changed = true;
+                            }
+                        } else {
+                            let mut cue = WaveCue {
+                                id: line.id,
+                                times,
+                                label: cx.new(|_| CueLabel {
+                                    style: line.style.trim().to_owned().into(),
+                                    actor: line.actor.trim().to_owned().into(),
+                                    text: line.text.clone().into(),
+                                    active: count == 0,
+                                    available: 0.,
+                                    align_end: false,
+                                }),
+                                motion: CueMotion::default(),
+                            };
+                            if let Some(slot) = cursor.cues.get_mut(count) {
+                                if count == 0 {
+                                    cue.motion = std::mem::take(&mut slot.motion);
+                                }
+                                *slot = cue;
+                            } else {
+                                cursor.cues.push(cue);
+                            }
+                            text_changed = true;
+                        }
+                        count += 1;
+                    }
                 }
+                text_changed |= cursor.cues.len() != count;
+                cursor.cues.truncate(count);
                 if cursor.view_start != self.view_start
                     || cursor.span != self.span
                     || cursor.loaded != state.loaded
@@ -1266,16 +1469,26 @@ impl AudioPanel {
 
     pub fn render_compact(
         &self,
-        state: &AudioState,
-        video: bool,
-        appearance: &crate::Appearance,
+        snapshot: &crate::Snapshot,
         height: f32,
         focused: bool,
         line: Option<&crate::Line>,
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement {
+        let state = &snapshot.audio;
+        let video = snapshot.video;
+        let appearance = &snapshot.appearance;
+        let step = |id: &'static str, icon| {
+            Button::new(id)
+                .rounded(px(999.))
+                .small()
+                .px(px(7.))
+                .py(px(3.))
+                .child(Icon::new(icon).size(px(15.)))
+        };
         let mut controls = div()
             .h_flex()
+            .max_w_full()
             .flex_wrap()
             .gap_2()
             .items_center()
@@ -1461,6 +1674,28 @@ impl AudioPanel {
                     menu
                 })
         });
+        controls = controls.child(crate::page::with_tooltip(
+            crate::page::toggle_chip(
+                cx,
+                "audio-subtitle-text",
+                "字幕",
+                state.subtitle_text,
+                false,
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                let value = if view.snapshot.audio.subtitle_text {
+                    "0"
+                } else {
+                    "1"
+                };
+                view.invoke(
+                    json!({"op":"preferences", "action":"apply",
+                        "fields":{"Audio/Display/Draw/Subtitle Text":value}}),
+                    cx,
+                );
+            })),
+            "在波形上显示字幕、样式和角色，前后句随范围设置显示",
+        ));
         let bounds = self.bounds.clone();
         let workspace = cx.weak_entity();
         // The rendered waveform image is drawn for a dark display, so keep the
@@ -1499,16 +1734,7 @@ impl AudioPanel {
             );
         let width = f32::from(self.bounds.borrow().size.width).max(1.);
         let on_track = state.loaded && state.subtitle_text;
-        let label = line
-            .map(|line| match (line.style.trim(), line.actor.trim()) {
-                (name, "") | ("", name) => name.to_owned(),
-                (style, actor) => format!("{style} / {actor}"),
-            })
-            .unwrap_or_default();
-        let subtitle = line
-            .filter(|_| on_track)
-            .map(|line| (label.as_str(), line.text.as_str()));
-        self.sync_overlay(state, subtitle, appearance, cx);
+        self.sync_overlay(state, line, &snapshot.lines, appearance, cx);
         // The container's measured height is what the host was asked to render
         // for, so slices are matched against it rather than against the height
         // the layout requested: flex compression can make the two differ, and
@@ -1790,23 +2016,18 @@ impl AudioPanel {
                         )
                     })),
             );
+        let divider = || div().w(px(1.)).h(px(18.)).mx_1().bg(p.border);
         let sound = div()
             .h_flex()
-            .flex_wrap()
             .gap_1()
             .items_center()
+            .child(divider())
             .child(rates)
-            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.border))
+            .child(divider())
             .child(
-                Button::new("audio-volume-down")
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
-                    .child(Icon::new(IconName::Minus).size(px(15.)))
+                step("audio-volume-down", IconName::Minus)
                     .accessibility_label("音量 −")
                     .tooltip("音量 −10%")
-                    .ghost()
                     .disabled(!state.loaded || state.linked)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let volume = (view.snapshot.audio.volume - 10).clamp(0, 1000);
@@ -1833,15 +2054,9 @@ impl AudioPanel {
                 },
             ))
             .child(
-                Button::new("audio-volume-up")
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
-                    .child(Icon::new(IconName::Plus).size(px(15.)))
+                step("audio-volume-up", IconName::Plus)
                     .accessibility_label("音量 +")
                     .tooltip("音量 +10%")
-                    .ghost()
                     .disabled(!state.loaded || state.linked)
                     .on_click(cx.listener(|view, _, _, cx| {
                         let volume = (view.snapshot.audio.volume + 10).clamp(0, 1000);
@@ -1994,6 +2209,7 @@ impl AudioPanel {
         let palette = crate::workspace_theme::Palette::current(cx);
         let mut cue = div().h_flex().items_center().gap_2().flex_1().min_w_0();
         if let Some(line) = line.filter(|_| !on_track) {
+            let label = cue_label(line);
             if !label.is_empty() {
                 cue = cue.child(
                     div()
@@ -2317,18 +2533,14 @@ impl AudioPanel {
                     .child(hints)
                     .child(scrollbar),
             );
-        let compact_viewport = div()
+        let gain_controls = div()
             .h_flex()
-            .flex_wrap()
             .gap_1()
             .items_center()
+            .child(divider())
             .child(
-                Button::new("audio-gain-down")
-                    .child(Icon::new(IconName::Minus).size(px(15.)))
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
+                step("audio-gain-down", IconName::Minus)
+                    .accessibility_label("降低波形增益")
                     .tooltip("降低波形增益（÷2）")
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -2356,12 +2568,8 @@ impl AudioPanel {
                 },
             ))
             .child(
-                Button::new("audio-gain-up")
-                    .child(Icon::new(IconName::Plus).size(px(15.)))
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
+                step("audio-gain-up", IconName::Plus)
+                    .accessibility_label("提高波形增益")
                     .tooltip("提高波形增益（×2）")
                     .disabled(!state.loaded)
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -2371,7 +2579,12 @@ impl AudioPanel {
                             cx,
                         );
                     })),
-            )
+            );
+        let zoom_controls = div()
+            .h_flex()
+            .gap_1()
+            .items_center()
+            .child(divider())
             .child(
                 Button::new("audio-fit-line")
                     .child(Icon::new(IconName::Locate).size(px(15.)))
@@ -2393,12 +2606,7 @@ impl AudioPanel {
                     })),
             )
             .child(
-                Button::new("audio-zoom-out")
-                    .child(Icon::new(IconName::ZoomOut).size(px(15.)))
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
+                step("audio-zoom-out", IconName::Minus)
                     .accessibility_label("缩小波形")
                     .tooltip("缩小波形时间轴")
                     .disabled(!state.loaded)
@@ -2412,12 +2620,7 @@ impl AudioPanel {
             )
             .child(self.zoom_control(state.loaded, cx))
             .child(
-                Button::new("audio-zoom-in")
-                    .child(Icon::new(IconName::ZoomIn).size(px(15.)))
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
+                step("audio-zoom-in", IconName::Plus)
                     .accessibility_label("放大波形")
                     .tooltip("放大波形时间轴")
                     .disabled(!state.loaded)
@@ -2428,20 +2631,30 @@ impl AudioPanel {
                         cx.notify();
                     })),
             );
-        // View/playback above, behaviour and modes below.
+        let playback = div()
+            .h_flex()
+            .max_w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .child(div().h_flex().gap_1().child(transport).child(mode_seg))
+            .child(gain_controls)
+            .child(zoom_controls)
+            .child(sound);
         panel = panel
             .child(
                 div()
                     .h_flex()
+                    .w_full()
                     .flex_wrap()
+                    .justify_between()
                     .items_center()
-                    .gap_1()
+                    .gap_3()
                     .flex_shrink_0()
-                    .child(div().h_flex().gap_1().child(transport).child(mode_seg))
-                    .child(compact_viewport)
-                    .child(sound),
+                    .child(playback)
+                    .child(controls),
             )
-            .child(controls)
             .child(karaoke.when(state.karaoke, |row| row));
         panel.into_any_element()
     }
@@ -2871,8 +3084,45 @@ mod tests {
         assert!(tall.iter().all(|key| key.height == 240));
     }
 
+    #[test]
+    fn waveform_cue_tracks_visible_handles() {
+        assert_eq!(super::cue_slot(10., 80., 100.), Some((18., 72., false)));
+        assert_eq!(super::cue_slot(10., 120., 100.), Some((18., 100., false)));
+        assert_eq!(super::cue_slot(-10., 80., 100.), Some((0., 72., true)));
+        assert_eq!(super::cue_slot(-10., 120., 100.), Some((0., 100., false)));
+        assert_eq!(super::cue_slot(-50., -20., 100.), None);
+        assert_eq!(super::cue_slot(0., 100., 100.), Some((8., 92., false)));
+    }
+
+    #[test]
+    fn scrolling_cancels_in_flight_cue_motion() {
+        let mut motion = super::CueMotion::default();
+        let now = std::time::Instant::now();
+        let at = |ms| now + std::time::Duration::from_millis(ms);
+        motion.position(100., now, false);
+        assert_eq!(motion.position(120., now, false), 100.);
+        for (ms, x) in [(8, 110.), (16, 80.), (24, 90.)] {
+            assert_eq!(motion.position(x, at(ms), true), x);
+            assert!(motion.since.is_none());
+        }
+        assert_eq!(motion.position(90., at(32), false), 90.);
+    }
+
+    #[test]
+    fn cue_motion_settles_and_dragging_is_immediate() {
+        let mut motion = super::CueMotion::default();
+        let now = std::time::Instant::now();
+        let at = |ms| now + std::time::Duration::from_millis(ms);
+        assert_eq!(motion.position(10., now, false), 10.);
+        assert_eq!(motion.position(30., now, false), 10.);
+        assert_eq!(motion.position(30., at(75), false), 27.5);
+        assert_eq!(motion.position(30., at(150), false), 30.);
+        assert_eq!(motion.position(80., at(160), true), 80.);
+    }
+
     fn range(start: i64, end: i64, selected: bool) -> AudioRange {
         AudioRange {
+            row: None,
             start,
             end,
             selected,

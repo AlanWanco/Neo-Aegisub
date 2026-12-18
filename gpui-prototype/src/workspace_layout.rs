@@ -381,9 +381,7 @@ impl Render for Workspace {
                     let line = self.snapshot.lines.iter().find(|line| line.id == self.selected_line);
                     left = left
                         .child(self.audio.render_compact(
-                            &self.snapshot.audio,
-                            self.snapshot.video,
-                            &self.snapshot.appearance,
+                            &self.snapshot,
                             self.audio_panel_height,
                             focus_area == KeyFocus::Audio,
                             line,

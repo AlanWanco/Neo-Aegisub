@@ -62,5 +62,6 @@ public:
 	/// @param start First millisecond in range
 	/// @param end   One past last millisecond in range
 	/// @param style Style of the range added
-	virtual void AddRange(int start, int end, AudioRenderingStyle style) = 0;
+	/// @param row Zero-based subtitle row, or -1 for a non-dialogue range
+	virtual void AddRange(int start, int end, AudioRenderingStyle style, int row = -1) = 0;
 };
