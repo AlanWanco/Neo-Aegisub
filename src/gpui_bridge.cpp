@@ -49,6 +49,7 @@
 #include <libaegisub/cajun/writer.h>
 #include <libaegisub/dispatch.h>
 #include <libaegisub/charset_conv.h>
+#include <libaegisub/character_count.h>
 #include <libaegisub/log.h>
 
 
@@ -781,6 +782,9 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		out << "],\"text_selection\":[" << context->textSelectionController->GetSelectionStart()
 		    << ',' << context->textSelectionController->GetSelectionEnd() << "]";
 		out << ",\"lines\":[";
+		int count_flags = agi::IGNORE_BLOCKS;
+		if (OPT_GET("Subtitle/Character Counter/Ignore Whitespace")->GetBool()) count_flags |= agi::IGNORE_WHITESPACE;
+		if (OPT_GET("Subtitle/Character Counter/Ignore Punctuation")->GetBool()) count_flags |= agi::IGNORE_PUNCTUATION;
 		bool first = true;
 		for (auto const& line : context->ass->Events) {
 			if (!first) out << ',';
@@ -797,6 +801,7 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 			    << ",\"actor\":" << quote_json(line.Actor.get())
 			    << ",\"effect\":" << quote_json(line.Effect.get())
 			    << ",\"margin\":[" << line.Margin[0] << ',' << line.Margin[1] << ',' << line.Margin[2] << ']'
+			    << ",\"characters\":" << agi::CharacterCount(line.Text.get(), count_flags)
 			    << ",\"display_text\":" << quote_json(GridDisplayText(line))
 			    << ",\"text\":" << quote_json(line.Text.get()) << '}';
 		}

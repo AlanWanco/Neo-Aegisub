@@ -13,3 +13,7 @@ build*/
 
 # Rust build artifacts
 gpui-prototype/target
+
+# Local skills and notes
+/.pi/skills/impeccable/
+/TODO.md

@@ -340,10 +340,11 @@ impl Workspace {
     /// Adds or removes an optional column, keeping the canonical left-to-right
     /// order so a re-added column returns to where it was.
     fn toggle_subtitle_column(&mut self, column: SubtitleColumn) {
-        const ORDER: [SubtitleColumn; 7] = [
+        const ORDER: [SubtitleColumn; 8] = [
             SubtitleColumn::IdLayer,
             SubtitleColumn::Time,
             SubtitleColumn::StyleActor,
+            SubtitleColumn::Cps,
             SubtitleColumn::Layer,
             SubtitleColumn::Effect,
             SubtitleColumn::Actor,
@@ -379,6 +380,13 @@ impl Workspace {
         let appearance = &self.snapshot.appearance;
         let line_bg = appearance.color("Colour/Subtitle Grid/Background/Background", p.surface);
         let foreground = appearance.color("Colour/Subtitle Grid/Standard", p.text);
+        let cps_colors = [
+            (
+                appearance.cps_error as f64,
+                appearance.color("Colour/Subtitle Grid/CPS Error", gpui_kit::component::Theme::global(cx).danger),
+            ),
+            (appearance.cps_warning as f64, p.warning),
+        ];
         let selected_foreground =
             appearance.color("Colour/Subtitle Grid/Selection", p.selected_text);
         let comment_bg = appearance.color("Colour/Subtitle Grid/Background/Comment", p.inset);
@@ -805,7 +813,7 @@ impl Workspace {
         let editor_height = self.subtitle_editor_height;
         // The four line-text actions of the classic edit box, directly under the
         // text they rewrite; they used to be reachable only from the palette.
-        let mut text_actions = div().h_flex().gap_1().items_center();
+        let mut text_actions = div().h_flex().gap_1().items_center().flex_shrink_0();
         for (id, label, tip, name, icon) in [
             (
                 "text-revert",
@@ -956,12 +964,18 @@ impl Workspace {
                     .child(
                         div()
                             .h_flex()
-                            .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(text_actions)
-                            .child(div().flex_1())
-                            .child(div().ml_auto().child(playback_toolbar)),
+                            .child(
+                                div()
+                                    .id("subtitle-editor-text-actions")
+                                    .h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(text_actions)
+                                    .overflow_x_scrollbar(),
+                            )
+                            .child(div().flex_shrink_0().child(playback_toolbar)),
                     );
         let editor_section = div()
             .id("subtitle-editor-section")
@@ -1297,6 +1311,7 @@ impl Workspace {
                                                 accent,
                                                 accent.opacity(0.28),
                                                 frame_rate,
+                                                &cps_colors,
                                             )
                                         }))
                                         .children({

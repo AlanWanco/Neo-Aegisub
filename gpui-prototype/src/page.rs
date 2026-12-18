@@ -508,7 +508,22 @@ pub fn select_trigger(
     value: impl Into<gpui_kit::SharedString>,
     disabled: bool,
 ) -> Button {
-    let p = Palette::current(cx);
+    select_trigger_with_indicator(
+        id,
+        value,
+        disabled,
+        Icon::new(IconName::ChevronDown)
+            .size(px(14.))
+            .text_color(Palette::current(cx).muted),
+    )
+}
+
+pub fn select_trigger_with_indicator(
+    id: impl Into<gpui_kit::ElementId>,
+    value: impl Into<gpui_kit::SharedString>,
+    disabled: bool,
+    indicator: impl IntoElement,
+) -> Button {
     Button::new(id)
         .rounded(gpui_kit::px(999.))
         .small()
@@ -524,11 +539,7 @@ pub fn select_trigger(
                 .text_left()
                 .child(value.into()),
         )
-        .child(
-            Icon::new(IconName::ChevronDown)
-                .size(px(14.))
-                .text_color(p.muted),
-        )
+        .child(indicator)
 }
 
 /// Checkbox row for a boolean setting inside a card.

@@ -207,7 +207,7 @@ std::string Appearance() {
 	                 "Colour/Subtitle/Syntax/Tags", "Colour/Subtitle/Syntax/Parameters",
 	                 "Colour/Subtitle/Syntax/Error", "Colour/Subtitle/Syntax/Background/Error",
 	                 "Colour/Subtitle/Syntax/Line Break", "Colour/Subtitle/Syntax/Karaoke Template",
-	                 "Colour/Subtitle/Syntax/Karaoke Variable"}) {
+	                 "Colour/Subtitle/Syntax/Karaoke Variable", "Colour/Subtitle Grid/CPS Error"}) {
 		if (OPT_GET(key)->IsDefault()) continue;
 		auto color = ui::OptionColour(key);
 		colors[key] = static_cast<int64_t>((uint32_t(color.r) << 24) | (uint32_t(color.g) << 16) | (uint32_t(color.b) << 8) | color.a);
@@ -222,6 +222,8 @@ std::string Appearance() {
 	result["default_colors"] = std::move(default_colors);
 	result["grid_font"] = OPT_GET("Subtitle/Grid/Font Face")->GetString();
 	result["grid_size"] = OPT_GET("Subtitle/Grid/Font Size")->GetInt();
+	result["cps_warning"] = OPT_GET("Subtitle/Character Counter/CPS Warning Threshold")->GetInt();
+	result["cps_error"] = OPT_GET("Subtitle/Character Counter/CPS Error Threshold")->GetInt();
 	result["edit_font"] = OPT_GET("Subtitle/Edit Box/Font Face")->GetString();
 	result["edit_size"] = OPT_GET("Subtitle/Edit Box/Font Size")->GetInt();
 	result["underline_endpoints"] = OPT_GET("Colour/Subtitle/Syntax/Underline/Drawing Endpoint")->GetBool();

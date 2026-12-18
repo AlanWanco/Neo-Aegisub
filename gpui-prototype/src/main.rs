@@ -294,6 +294,8 @@ struct Line {
     margin: [i64; 3],
     text: String,
     #[serde(default)]
+    characters: Option<usize>,
+    #[serde(default)]
     display_text: String,
 }
 
@@ -330,6 +332,7 @@ enum SubtitleColumn {
     IdLayer,
     Time,
     StyleActor,
+    Cps,
     Layer,
     Effect,
     Actor,
@@ -342,6 +345,7 @@ impl SubtitleColumn {
             Self::IdLayer => "行 / 层",
             Self::Time => "开始 → 结束",
             Self::StyleActor => "样式 / 角色",
+            Self::Cps => "字/秒",
             Self::Layer => "图层",
             Self::Effect => "效果",
             Self::Actor => "演员",
@@ -354,6 +358,7 @@ impl SubtitleColumn {
             Self::IdLayer => (secondary * 4.2).clamp(46., 70.),
             Self::Time => (secondary * 15.5).clamp(170., 245.),
             Self::StyleActor => (secondary * 12.6).clamp(150., 235.),
+            Self::Cps => (secondary * 3.8).clamp(46., 70.),
             Self::Layer => 52.,
             Self::Effect => (secondary * 9.).clamp(90., 160.),
             Self::Actor => (secondary * 7.5).clamp(80., 140.),
@@ -367,6 +372,7 @@ impl SubtitleColumn {
             Self::IdLayer => 44.,
             Self::Time => 172.,
             Self::StyleActor => 104.,
+            Self::Cps => 40.,
             Self::Layer => 32.,
             Self::Effect => 52.,
             Self::Actor => 52.,
@@ -375,8 +381,8 @@ impl SubtitleColumn {
     }
 
     /// Columns the user can add from the header menu.
-    fn optional() -> [Self; 4] {
-        [Self::Layer, Self::Effect, Self::Actor, Self::Comment]
+    fn optional() -> [Self; 5] {
+        [Self::Cps, Self::Layer, Self::Effect, Self::Actor, Self::Comment]
     }
 }
 
@@ -390,6 +396,10 @@ struct Appearance {
     grid_font: String,
     #[serde(default)]
     grid_size: i64,
+    #[serde(default)]
+    cps_warning: i64,
+    #[serde(default)]
+    cps_error: i64,
     #[serde(default)]
     edit_font: String,
     #[serde(default)]
@@ -1031,8 +1041,26 @@ fn line_field_row(
                     let current = view.property_inputs[key].read(cx).value().to_string();
                     let weak = cx.weak_entity();
                     let disabled = view.selected_line < 0;
-                    let label = current.clone();
-                    let select = page::select_trigger(cx, "editor-style-select", label, disabled)
+                    let index = options.iter().position(|name| name == &current);
+                    let arrow = |icon, available| {
+                        Icon::new(icon)
+                            .size(px(12.))
+                            .text_color(if available { p.muted } else { p.muted.opacity(0.3) })
+                    };
+                    let has_styles = !disabled && !options.is_empty();
+                    let indicator = div()
+                        .v_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .w(px(14.))
+                        .child(arrow(IconName::ChevronUp, has_styles && index != Some(0)))
+                        .child(arrow(
+                            IconName::ChevronDown,
+                            has_styles && index.is_none_or(|i| i + 1 < options.len()),
+                        ));
+                    let select = page::select_trigger_with_indicator(
+                        "editor-style-select", current, disabled, indicator,
+                    )
                         .h(px(32.))
                         .accessibility_label("样式")
                         .dropdown_menu(move |mut menu, _, _| {
@@ -1837,6 +1865,7 @@ impl Workspace {
                 SubtitleColumn::IdLayer,
                 SubtitleColumn::Time,
                 SubtitleColumn::StyleActor,
+                SubtitleColumn::Cps,
             ],
             subtitle_column_widths: Vec::new(),
             subtitle_widths_loaded: false,
@@ -1962,6 +1991,7 @@ fn subtitle_cell(
     accent: gpui_kit::Hsla,
     divider: gpui_kit::Hsla,
     frame_rate: Option<f64>,
+    cps_colors: &[(f64, gpui_kit::Hsla); 2],
 ) -> gpui_kit::AnyElement {
     let cell = || {
         div()
@@ -2029,6 +2059,20 @@ fn subtitle_cell(
                 );
             }
             row.into_any_element()
+        }
+        SubtitleColumn::Cps => {
+            let Some(count) = line.characters.filter(|_| end > start) else {
+                return cell().text_color(muted).child("—").into_any_element();
+            };
+            let speed = count as f64 * 1000. / (end - start) as f64;
+            let color = cps_colors.iter().find_map(|&(threshold, color)| {
+                (threshold > 0. && speed >= threshold).then_some(color)
+            }).unwrap_or(muted);
+            cell()
+                .font_family(time_font)
+                .text_color(color)
+                .child(format!("{speed:.1}"))
+                .into_any_element()
         }
         SubtitleColumn::Layer => cell()
             .text_color(muted)
