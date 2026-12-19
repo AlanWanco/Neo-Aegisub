@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::Context as _;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 impl Workspace {
     fn select_lines(&mut self, id: i64, extend: bool, toggle: bool, cx: &mut Context<Self>) {
@@ -1028,6 +1029,25 @@ impl Workspace {
                     )
                     .child(div().flex_1())
                     .child(
+                        Button::new("subtitle-scroll-top")
+                            .small()
+                            .ghost()
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .icon(IconName::ArrowUpToLine)
+                            .accessibility_label("回到顶端")
+                            .tooltip("回到字幕列表顶端")
+                            .disabled(row_count == 0)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.list_scroll_handle.scroll_to_item_strict_with_offset(
+                                    0,
+                                    gpui_kit::ScrollStrategy::Top,
+                                    0,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("subtitle-columns")
                             .rounded(gpui_kit::px(999.))
                             .small()
@@ -1364,6 +1384,11 @@ impl Workspace {
                         )
                         .track_scroll(&self.list_scroll_handle)
                         .size_full(),
+                    )
+                    .child(
+                        Scrollbar::vertical(&self.list_scroll_handle)
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| styles.thumb(|thumb| thumb.bg(p.grip))),
                     ),
             );
         let editor_height = editor_height

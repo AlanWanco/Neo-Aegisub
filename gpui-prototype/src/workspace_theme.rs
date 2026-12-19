@@ -12,6 +12,8 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         AudioLines,
         Rows3,
+        Columns3,
+        ArrowUpToLine,
         Languages,
         Clock3,
         Paperclip,
