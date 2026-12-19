@@ -63,6 +63,7 @@ impl Workspace {
             || snapshot.audio.loaded != self.snapshot.audio.loaded;
         if audio_changed {
             self.audio.view_start = 0;
+            self.last_audio_position = None;
             self.clear_audio_image(cx);
             self.audio.tile_inflight.clear();
             self.audio.clear_drag_state(cx);
@@ -146,10 +147,49 @@ impl Workspace {
         {
             self.video_title_dirty = true;
         }
+        let was_audio_playing = self.snapshot.audio.playing;
+        let prev_video_time = self.snapshot.video_time;
         self.snapshot = snapshot;
+        if self.snapshot.audio.playing {
+            self.last_audio_position = Some(self.snapshot.audio.position);
+        }
+        if !was_playing && self.snapshot.playing {
+            self.last_media_focus = MediaFocus::Video;
+        } else if !was_audio_playing && self.snapshot.audio.playing && !self.snapshot.playing {
+            self.last_media_focus = MediaFocus::Audio;
+        }
         self.audio.sync_playback(&self.snapshot.audio, cx);
-        if self.audio.follow_playback(&self.snapshot.audio) {
+        let scrolled = if self.snapshot.audio.playing {
+            if self.video_audio_sync {
+                self.audio
+                    .follow_time(&self.snapshot.audio, self.snapshot.audio.position)
+            } else {
+                self.audio.follow_playback(&self.snapshot.audio)
+            }
+        } else if self.video_audio_sync
+            && self.snapshot.video
+            && (self.snapshot.playing || self.snapshot.video_time != prev_video_time)
+            && !self.audio.is_dragging_or_pending()
+        {
+            self.audio
+                .follow_time(&self.snapshot.audio, self.snapshot.video_time)
+        } else {
+            false
+        };
+        if scrolled {
             self.audio.sync_viewport(cx);
+        }
+        if self.video_audio_sync && self.snapshot.video && !self.snapshot.playing {
+            if self.snapshot.audio.playing {
+                self.sync_video_to_audio_time(self.snapshot.audio.position, false, cx);
+            } else if was_audio_playing {
+                if let Some(pos) = self.last_audio_position {
+                    self.sync_video_to_audio_time(pos, true, cx);
+                }
+            }
+        }
+        if self.subtitle_follow_playback {
+            self.follow_subtitle_playback(false, cx);
         }
         if !was_playing && (self.snapshot.playing || self.snapshot.audio.playing) {
             self.poll_wake.wake();
@@ -193,13 +233,98 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Which media clock the subtitle list follows and highlights. While one
+    /// stream is playing it always wins (Aegisub plays only one at a time);
+    /// while paused, video-audio sync unifies both and otherwise focus picks.
+    pub(super) fn active_playback_target(&self) -> (MediaFocus, Option<i64>) {
+        if self.snapshot.playing && self.snapshot.video {
+            return (MediaFocus::Video, Some(self.snapshot.video_time));
+        }
+        if self.snapshot.audio.playing && self.snapshot.audio.loaded {
+            return (MediaFocus::Audio, Some(self.snapshot.audio.position));
+        }
+        let audio_time = self.last_audio_position.unwrap_or(self.snapshot.audio.start);
+        if self.video_audio_sync {
+            if self.snapshot.video {
+                return (MediaFocus::Video, Some(self.snapshot.video_time));
+            }
+            if self.snapshot.audio.loaded {
+                return (MediaFocus::Audio, Some(audio_time));
+            }
+            return (MediaFocus::Video, None);
+        }
+        let focus = match self.key_focus {
+            KeyFocus::Audio => MediaFocus::Audio,
+            KeyFocus::Video => MediaFocus::Video,
+            KeyFocus::Grid => self.last_media_focus,
+        };
+        match focus {
+            MediaFocus::Audio if self.snapshot.audio.loaded => {
+                (MediaFocus::Audio, Some(audio_time))
+            }
+            MediaFocus::Video if self.snapshot.video => {
+                (MediaFocus::Video, Some(self.snapshot.video_time))
+            }
+            _ if self.snapshot.video => (MediaFocus::Video, Some(self.snapshot.video_time)),
+            _ if self.snapshot.audio.loaded => (MediaFocus::Audio, Some(audio_time)),
+            _ => (focus, None),
+        }
+    }
+
+    pub(super) fn follow_subtitle_playback(
+        &mut self,
+        force_scroll: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (_, Some(time_ms)) = self.active_playback_target() else {
+            return false;
+        };
+        let live_timing = self.autocommit_timing;
+        let filter = self.search.read(cx).value().to_lowercase();
+        let matched = self
+            .snapshot
+            .lines
+            .iter()
+            .filter(|line| matches_subtitle_filter(line, &filter))
+            .enumerate()
+            .find_map(|(visible_index, line)| {
+                let (start, end) = line.timing(live_timing);
+                (start <= time_ms && time_ms < end).then_some((visible_index, line.id))
+            });
+        match matched {
+            Some((visible_index, line_id)) => {
+                if force_scroll || self.last_followed_line_id != Some(line_id) {
+                    self.last_followed_line_id = Some(line_id);
+                    self.list_scroll_handle.scroll_to_item_strict_with_offset(
+                        visible_index,
+                        gpui_kit::ScrollStrategy::Top,
+                        2,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                if self.last_followed_line_id.is_some() {
+                    self.last_followed_line_id = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     pub(super) fn apply_playback(&mut self, playback: PlaybackSnapshot, cx: &mut Context<Self>) {
         if self.snapshot.video != playback.video || self.video_epoch != playback.video_epoch {
             return;
         }
         let frame = self.snapshot.frame;
+        let prev_video_time = self.snapshot.video_time;
         let playing = self.snapshot.playing;
         let audio_playing = self.snapshot.audio.playing;
+        let prev_audio_position = self.snapshot.audio.position;
         let audio_start = self.snapshot.audio.start;
         let audio_end = self.snapshot.audio.end;
         self.snapshot.frame = playback.frame;
@@ -207,6 +332,14 @@ impl Workspace {
         self.snapshot.playing = playback.playing;
         self.snapshot.audio.playing = playback.audio_playing;
         self.snapshot.audio.position = playback.audio_position;
+        if self.snapshot.audio.playing {
+            self.last_audio_position = Some(self.snapshot.audio.position);
+        }
+        if !playing && self.snapshot.playing {
+            self.last_media_focus = MediaFocus::Video;
+        } else if !audio_playing && self.snapshot.audio.playing && !self.snapshot.playing {
+            self.last_media_focus = MediaFocus::Audio;
+        }
         if !self.audio.is_dragging_or_pending()
             && playback.audio_epoch == self.snapshot.audio.epoch
         {
@@ -219,13 +352,43 @@ impl Workspace {
             self.snapshot.audio.decoded_samples = playback.audio_decoded_samples;
         }
         self.audio.sync_playback(&self.snapshot.audio, cx);
-        let scrolled = self.audio.follow_playback(&self.snapshot.audio);
+        let scrolled = if self.snapshot.audio.playing {
+            if self.video_audio_sync {
+                self.audio
+                    .follow_time(&self.snapshot.audio, self.snapshot.audio.position)
+            } else {
+                self.audio.follow_playback(&self.snapshot.audio)
+            }
+        } else if self.video_audio_sync
+            && self.snapshot.video
+            && (self.snapshot.playing || self.snapshot.video_time != prev_video_time)
+            && !self.audio.is_dragging_or_pending()
+        {
+            self.audio
+                .follow_time(&self.snapshot.audio, self.snapshot.video_time)
+        } else {
+            false
+        };
         if scrolled {
             self.audio.sync_viewport(cx);
         }
         if (scrolled || more_audio_decoded) && self.active_panel == Panel::Subtitles {
             self.refresh_audio(cx);
         }
+        if self.video_audio_sync && self.snapshot.video && !self.snapshot.playing {
+            if self.snapshot.audio.playing {
+                self.sync_video_to_audio_time(self.snapshot.audio.position, false, cx);
+            } else if audio_playing {
+                if let Some(pos) = self.last_audio_position {
+                    self.sync_video_to_audio_time(pos, true, cx);
+                }
+            }
+        }
+        let followed = if self.subtitle_follow_playback {
+            self.follow_subtitle_playback(false, cx)
+        } else {
+            false
+        };
         // Repaint only when a visible playback value changes.
         if self.snapshot.frame != frame
             || self.snapshot.playing != playing
@@ -233,6 +396,10 @@ impl Workspace {
             || self.snapshot.audio.start != audio_start
             || self.snapshot.audio.end != audio_end
             || scrolled
+            || followed
+            || (self.video_audio_sync
+                && self.snapshot.audio.playing
+                && self.snapshot.audio.position != prev_audio_position)
         {
             cx.notify();
         }

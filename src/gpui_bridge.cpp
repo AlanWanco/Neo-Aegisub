@@ -948,6 +948,22 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 	}
 
 	std::string Seek(json::Object const& object) {
+		if (auto time_it = object.find("time_ms"); time_it != object.end()) {
+			if (!context->project->VideoProvider()) return R"({"ok":false,"error":"no video is loaded"})";
+			int const ms = static_cast<int>(std::clamp<int64_t>(
+				static_cast<json::Integer const&>(time_it->second),
+				0,
+				std::numeric_limits<int>::max()
+			));
+			int const target = std::clamp(
+				context->videoController->FrameAtTime(ms),
+				0,
+				context->project->VideoProvider()->GetFrameCount() - 1
+			);
+			if (target != context->videoController->GetFrameN())
+				context->videoController->JumpToFrame(target);
+			return R"({"ok":true})";
+		}
 		auto frame_it = object.find("frame");
 		if (frame_it == object.end())
 			return R"({"ok":false,"error":"missing frame"})";

@@ -327,6 +327,12 @@ enum KeyFocus {
     Video,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaFocus {
+    Video,
+    Audio,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, Deserialize)]
 enum SubtitleColumn {
     IdLayer,
@@ -1519,6 +1525,21 @@ struct Workspace {
     /// Set when a pointer gesture picked rows, so the resulting snapshot leaves
     /// the list where the user put it instead of pinning the row to the top.
     follow_suppressed: bool,
+    /// Automatically scroll and highlight the subtitle row matching playback.
+    subtitle_follow_playback: bool,
+    /// Keep video frame and audio waveform synchronized during playback/seeking.
+    video_audio_sync: bool,
+    /// Most recently focused/playing media source when video and audio are decoupled.
+    last_media_focus: MediaFocus,
+    /// Last observed audio playback position, kept after audio stops so focus
+    /// switching can still highlight the last heard cue.
+    last_audio_position: Option<i64>,
+    /// Subtitle line id most recently scrolled into view by playback follow.
+    last_followed_line_id: Option<i64>,
+    /// Single-flight state for syncing host video frames during audio playback.
+    audio_video_sync_inflight: bool,
+    audio_video_sync_pending: Option<i64>,
+    audio_video_sync_last_ms: Option<i64>,
     subtitle_filter_cache: Option<(String, Arc<Vec<usize>>)>,
     autocommit_timing: Option<(i64, i64, i64)>,
     subtitle_editor_height: f32,
@@ -1884,6 +1905,14 @@ impl Workspace {
             grid_drag_anchor: None,
             grid_drag_row: -1,
             follow_suppressed: false,
+            subtitle_follow_playback: false,
+            video_audio_sync: false,
+            last_media_focus: MediaFocus::Video,
+            last_audio_position: None,
+            last_followed_line_id: None,
+            audio_video_sync_inflight: false,
+            audio_video_sync_pending: None,
+            audio_video_sync_last_ms: None,
             subtitle_filter_cache: None,
             autocommit_timing: None,
             subtitle_editor_height: 252.,

@@ -423,8 +423,23 @@ impl Workspace {
             p.selected,
         );
         let inframe_bg = appearance.color("Colour/Subtitle Grid/Background/Inframe", p.raised);
-        let highlight_visible = appearance.highlight_visible && self.snapshot.video;
-        let video_time = self.snapshot.video_time;
+        let (follow_source, follow_time) = self.active_playback_target();
+        let highlight_time = if self.subtitle_follow_playback {
+            follow_time
+        } else if appearance.highlight_visible && self.snapshot.video {
+            Some(self.snapshot.video_time)
+        } else {
+            None
+        };
+        let follow_active = self.subtitle_follow_playback;
+        let sync_active = self.video_audio_sync;
+        let follow_tooltip = if sync_active {
+            "跟随播放（音画同步）：自动滚动并高亮当前播放字幕"
+        } else if follow_source == MediaFocus::Audio {
+            "跟随播放（当前焦点：音频）：自动滚动并高亮音频进度字幕"
+        } else {
+            "跟随播放（当前焦点：视频）：自动滚动并高亮视频进度字幕"
+        };
         let focus_grid = appearance.focus_grid;
         // The option is a point size. GPUI's logical pixel is a point on macOS
         // but 1/96 inch elsewhere, so only Windows and Linux need the 4/3
@@ -1060,6 +1075,75 @@ impl Workspace {
                     )
                     .child(div().flex_1())
                     .child(
+                        Button::new("subtitle-video-audio-sync")
+                            .small()
+                            .ghost()
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .icon(if sync_active {
+                                IconName::Link
+                            } else {
+                                IconName::Unlink
+                            })
+                            .selected(sync_active)
+                            .toggled(sync_active)
+                            .accessibility_label("音画同步")
+                            .tooltip("音画同步：视频播放带动波形滚动，音频播放同步视频画面")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.video_audio_sync = !view.video_audio_sync;
+                                if view.video_audio_sync {
+                                    let focus = match view.key_focus {
+                                        KeyFocus::Audio => MediaFocus::Audio,
+                                        KeyFocus::Video => MediaFocus::Video,
+                                        KeyFocus::Grid => view.last_media_focus,
+                                    };
+                                    if focus == MediaFocus::Audio && view.snapshot.audio.loaded {
+                                        let pos = if view.snapshot.audio.playing {
+                                            view.snapshot.audio.position
+                                        } else {
+                                            view.last_audio_position
+                                                .unwrap_or(view.snapshot.audio.start)
+                                        };
+                                        view.sync_video_to_audio_time(pos, true, cx);
+                                    } else if view.snapshot.video && view.snapshot.audio.loaded {
+                                        if view.audio.follow_time(
+                                            &view.snapshot.audio,
+                                            view.snapshot.video_time,
+                                        ) {
+                                            view.audio.sync_viewport(cx);
+                                            if view.active_panel == Panel::Subtitles {
+                                                view.refresh_audio(cx);
+                                            }
+                                        }
+                                    }
+                                    if view.subtitle_follow_playback {
+                                        view.follow_subtitle_playback(true, cx);
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("subtitle-follow-playback")
+                            .small()
+                            .ghost()
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .icon(IconName::Locate)
+                            .selected(follow_active)
+                            .toggled(follow_active)
+                            .accessibility_label("跟随播放")
+                            .tooltip(follow_tooltip)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.subtitle_follow_playback = !view.subtitle_follow_playback;
+                                view.last_followed_line_id = None;
+                                if view.subtitle_follow_playback {
+                                    view.follow_subtitle_playback(true, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("subtitle-scroll-top")
                             .small()
                             .ghost()
@@ -1239,16 +1323,15 @@ impl Workspace {
                                         let line = &lines[indices.as_ref().map_or(index, |rows| rows[index])];
                                         let (start, end) = line.timing(live_timing);
                                         let is_active = selected.contains(&line.id);
+                                        let is_in_playback = highlight_time
+                                            .is_some_and(|t| start <= t && t < end);
                                         let row_bg = if is_active && line.comment {
                                             selected_comment_bg
                                         } else if is_active {
                                             selected_bg
                                         } else if line.comment {
                                             comment_bg
-                                        } else if highlight_visible
-                                            && start <= video_time
-                                            && video_time < end
-                                        {
+                                        } else if is_in_playback {
                                             inframe_bg
                                         } else if line.row % 2 == 1 {
                                             stripe
@@ -1273,9 +1356,7 @@ impl Workspace {
                                         .bg(row_bg)
                                         .border_b_1()
                                         .border_color(border)
-                                        .when(!is_active && line.comment, |row| {
-                                            // Comments get their own stripe so the
-                                            // tinted background is not the only cue.
+                                        .when(!is_active && follow_active && is_in_playback, |row| {
                                             row.child(
                                                 div()
                                                     .ml(px(-14.))
@@ -1283,9 +1364,27 @@ impl Workspace {
                                                     .h_full()
                                                     .w(px(2.))
                                                     .flex_shrink_0()
-                                                    .bg(p.warning.opacity(0.75)),
+                                                    .bg(p.success),
                                             )
                                         })
+                                        .when(
+                                            !is_active
+                                                && line.comment
+                                                && !(follow_active && is_in_playback),
+                                            |row| {
+                                                // Comments get their own stripe so the
+                                                // tinted background is not the only cue.
+                                                row.child(
+                                                    div()
+                                                        .ml(px(-14.))
+                                                        .mr(px(12.))
+                                                        .h_full()
+                                                        .w(px(2.))
+                                                        .flex_shrink_0()
+                                                        .bg(p.warning.opacity(0.75)),
+                                                )
+                                            },
+                                        )
                                         .when(is_active, |row| {
                                             // The selection accent is its own bar:
                                             // a left border shares one colour with

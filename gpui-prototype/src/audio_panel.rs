@@ -1380,21 +1380,28 @@ impl AudioPanel {
             .clamp(0, (state.duration - self.span).max(0));
     }
 
-    pub fn follow_playback(&mut self, state: &AudioState) -> bool {
-        if !state.loaded || !state.playing || !state.lock_scroll {
+    pub fn follow_time(&mut self, state: &AudioState, time_ms: i64) -> bool {
+        if !state.loaded {
             return false;
         }
         let edge = self.span / 20;
         let start = self.view_start;
-        if state.position < start + edge {
-            self.view_start = state.position - edge;
-        } else if state.position > start + self.span - edge {
-            self.view_start = state.position - self.span + edge;
+        if time_ms < start + edge {
+            self.view_start = time_ms - edge;
+        } else if time_ms > start + self.span - edge {
+            self.view_start = time_ms - self.span + edge;
         }
         self.view_start = self
             .view_start
             .clamp(0, (state.duration - self.span).max(0));
         self.view_start != start
+    }
+
+    pub fn follow_playback(&mut self, state: &AudioState) -> bool {
+        if !state.playing || !state.lock_scroll {
+            return false;
+        }
+        self.follow_time(state, state.position)
     }
 
     /// Moves the view window from a cursor position while a pan is active.
@@ -1916,6 +1923,10 @@ impl AudioPanel {
                     }
                     let focus_changed = view.key_focus != crate::KeyFocus::Audio;
                     view.key_focus = crate::KeyFocus::Audio;
+                    view.last_media_focus = crate::MediaFocus::Audio;
+                    if focus_changed && view.subtitle_follow_playback {
+                        view.follow_subtitle_playback(true, cx);
+                    }
                     view.focus_handle.focus(window, cx);
                     view.audio.set_hover_x(None, cx);
                     view.audio.drag_button = Some(event.button);
@@ -2926,6 +2937,11 @@ mod tests {
         state.position = 59999;
         assert!(panel.follow_playback(&state));
         assert_eq!(panel.view_start, 48000);
+        // Synced video playback scrolls the waveform even when lock_scroll is off.
+        state.lock_scroll = false;
+        state.playing = false;
+        assert!(panel.follow_time(&state, 10000));
+        assert_eq!(panel.view_start, 9400);
     }
 
     #[test]

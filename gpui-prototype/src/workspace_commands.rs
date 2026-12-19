@@ -639,8 +639,24 @@ impl Workspace {
     }
 
     pub(crate) fn set_key_focus(&mut self, focus: KeyFocus, cx: &mut Context<Self>) {
-        if self.key_focus != focus {
+        let media_changed = match focus {
+            KeyFocus::Video => {
+                let changed = self.last_media_focus != MediaFocus::Video;
+                self.last_media_focus = MediaFocus::Video;
+                changed
+            }
+            KeyFocus::Audio => {
+                let changed = self.last_media_focus != MediaFocus::Audio;
+                self.last_media_focus = MediaFocus::Audio;
+                changed
+            }
+            KeyFocus::Grid => false,
+        };
+        if self.key_focus != focus || media_changed {
             self.key_focus = focus;
+            if self.subtitle_follow_playback && matches!(focus, KeyFocus::Video | KeyFocus::Audio) {
+                self.follow_subtitle_playback(true, cx);
+            }
             cx.notify();
         }
     }

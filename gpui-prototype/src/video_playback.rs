@@ -19,6 +19,45 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn sync_video_to_audio_time(
+        &mut self,
+        time_ms: i64,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.snapshot.video || self.timeline.dragging {
+            return;
+        }
+        let target = time_ms.max(0);
+        if !force
+            && self
+                .audio_video_sync_last_ms
+                .is_some_and(|last| (target - last).abs() < 15)
+        {
+            return;
+        }
+        if self.audio_video_sync_inflight {
+            self.audio_video_sync_pending = Some(target);
+            return;
+        }
+        self.audio_video_sync_inflight = true;
+        self.audio_video_sync_last_ms = Some(target);
+        let bridge = self.bridge.clone();
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            invoke_weak(&bridge, &weak, cx, json!({"op":"seek", "time_ms":target})).await;
+            let _ = weak.update(cx, |view, cx| {
+                view.audio_video_sync_inflight = false;
+                if let Some(next) = view.audio_video_sync_pending.take() {
+                    if view.video_audio_sync && view.snapshot.video && !view.snapshot.playing {
+                        view.sync_video_to_audio_time(next, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn flush_video_seek(&mut self, cx: &mut Context<Self>) {
         // One seek at a time. A seek restarts the decoder at the previous
         // keyframe, so issuing the next one while the last is still running
@@ -424,9 +463,17 @@ impl Workspace {
         );
         surface.set_view(self.snapshot.aspect, zoom, pan);
         self.native_visible = wants;
+        let audio_drives_video =
+            self.video_audio_sync && self.snapshot.audio.playing && !self.snapshot.playing;
+        let effective_playing = self.snapshot.playing || audio_drives_video;
+        let effective_time = if audio_drives_video {
+            self.snapshot.audio.position
+        } else {
+            self.snapshot.video_time
+        };
         surface.sync(
-            self.snapshot.playing,
-            self.snapshot.video_time,
+            effective_playing,
+            effective_time,
             self.snapshot.playback_rate,
             frame_secs,
         );
