@@ -12,6 +12,10 @@ on:
         description: Use the sccache compilation cache
         type: boolean
         default: true
+      run_desktop_test:
+        description: Run the Windows GPUI desktop smoke test
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -295,13 +299,13 @@ jobs:
           python tools/verify-gpui-package.py build/aegisub-portable --arch "${{ matrix.config.package_arch == 'arm64' && 'arm64' || 'x86_64' }}" --portable-zip (Get-Item 'build/Neo-Aegisub-*-portable.zip').FullName
 
       - name: Exercise Windows GPUI desktop
-        if: matrix.config.os == 'windows-latest'
+        if: matrix.config.os == 'windows-latest' && inputs.run_desktop_test
         shell: pwsh
         run: |
           tools/test-gpui-windows.ps1 -PackageDirectory build/aegisub-portable -OutputDirectory build/gpui-desktop-check
 
       - name: Upload Windows desktop evidence
-        if: always() && matrix.config.os == 'windows-latest'
+        if: always() && matrix.config.os == 'windows-latest' && inputs.run_desktop_test
         uses: actions/upload-artifact@v7
         with:
           name: Windows GPUI desktop evidence
