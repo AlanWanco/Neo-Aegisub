@@ -166,7 +166,7 @@ impl Render for Workspace {
             .track_focus(&self.focus_handle)
             .on_drop(cx.listener(|view, paths: &ExternalPaths, _, cx| view.open_dropped(paths, cx)))
             .on_mouse_move(
-                cx.listener(|view, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                cx.listener(|view, event: &gpui_kit::MouseMoveEvent, window, cx| {
                     if let Some(drag) = view.layout_drag {
                         if event.pressed_button == Some(gpui_kit::MouseButton::Left) {
                             match drag {
@@ -176,7 +176,7 @@ impl Render for Workspace {
                                 } => {
                                     view.subtitle_editor_height = (start_height
                                         + f32::from(event.position.y - start_y))
-                                    .clamp(210., 420.);
+                                    .clamp(150., 420.);
                                 }
                                 WorkspaceResizeDrag::AudioPanel {
                                     start_y,
@@ -185,6 +185,16 @@ impl Render for Workspace {
                                     view.audio_panel_height = (start_height
                                         + f32::from(event.position.y - start_y))
                                     .clamp(64., 320.);
+                                }
+                                WorkspaceResizeDrag::VideoPanel {
+                                    start_y,
+                                    start_height,
+                                } => {
+                                    let max_height = view.max_video_panel_height(window);
+                                    view.video_panel_height = Some(
+                                        (start_height + f32::from(event.position.y - start_y))
+                                            .clamp(120., max_height),
+                                    );
                                 }
                                 WorkspaceResizeDrag::PropertiesRail {
                                     start_x,
@@ -325,6 +335,34 @@ impl Render for Workspace {
                         cx.notify();
                     }),
                 );
+            let video_handle = (!side_by_side && show_video).then(|| {
+                div()
+                    .id("video-panel-resize-handle")
+                    .aria_label("调整视频预览高度")
+                    .role(gpui_kit::Role::Splitter)
+                    .h(px(4.))
+                    .w_full()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_row_resize()
+                    .child(div().w(px(48.)).h(px(3.)).rounded(px(2.)).bg(grip))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|view, event: &gpui_kit::MouseDownEvent, _, cx| {
+                            let start_height = view.video_panel_height.unwrap_or_else(|| {
+                                f32::from(view.video_view.bounds.borrow().size.height).max(120.)
+                            });
+                            view.layout_drag = Some(WorkspaceResizeDrag::VideoPanel {
+                                start_y: event.position.y,
+                                start_height,
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            });
             let mut column_handle = (side_by_side || split_editor).then(|| {
                 div()
                     .id(if split_editor {
@@ -390,14 +428,14 @@ impl Render for Workspace {
                         .child(audio_handle);
                 }
                 if show_video {
-                    // No handle under the preview: it fills whatever the audio
-                    // strip leaves, so there is no height to trade.
-                    left = left.child(self.render_player(
-                        window,
-                        side_by_side,
-                        focus_area == KeyFocus::Video,
-                        cx,
-                    ));
+                    left = left
+                        .child(self.render_player(
+                            window,
+                            side_by_side,
+                            focus_area == KeyFocus::Video,
+                            cx,
+                        ))
+                        .children(video_handle);
                 }
                 columns = columns.child(left);
                 if side_by_side {

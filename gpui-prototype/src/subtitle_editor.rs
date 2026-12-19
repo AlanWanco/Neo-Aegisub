@@ -894,11 +894,15 @@ impl Workspace {
         }
         let editor_content = div()
             .v_flex()
-            .flex_1()
             .min_w_0()
             // Without a floor the editor loses every share negotiation to the
             // properties card and the list, and collapses to nothing.
-            .min_h(px(150.))
+            .when(split || rail.is_some(), |content| {
+                content.flex_1().min_h(px(150.))
+            })
+            .when(!split && rail.is_none(), |content| {
+                content.h(px(editor_height)).flex_shrink_0()
+            })
             .gap_2()
             .when(rail.is_some(), |content| content.py_3().pl_3().pr_2())
             .when(rail.is_none(), |content| content.px_3().py_3())
@@ -1490,10 +1494,14 @@ impl Workspace {
             // Stop the list a radius short of the edge instead.
             .pb(px(crate::workspace_theme::RADIUS_LG))
             .shadow(crate::page::card_shadow(dark))
-            // The stacked properties card is a child of this section, so the
-            // section has to budget for it; otherwise the card is laid out over
-            // the editor's toolbars and clips them.
-            .child(editor_section.h(px(editor_height)).flex_shrink_0())
+            // When properties stack below the editor, `editor_content` owns the
+            // resizable height directly so a wrapped or expanded properties row
+            // is never clipped.
+            .child(
+                editor_section
+                    .when(rail.is_some(), |section| section.h(px(editor_height)))
+                    .flex_shrink_0(),
+            )
             .child(
                 div()
                     .id("subtitle-editor-list-resize-handle")

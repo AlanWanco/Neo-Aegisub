@@ -668,12 +668,22 @@ impl Workspace {
         }
     }
 
+    pub(super) fn max_video_panel_height(&self, window: &Window) -> f32 {
+        let viewport_h = f32::from(window.viewport_size().height);
+        let audio_reserve = if self.show_audio || self.video_popped {
+            self.audio_panel_height + 110.
+        } else {
+            0.
+        };
+        (viewport_h - audio_reserve - 380.).max(160.)
+    }
+
     /// The preview picture at the display aspect ratio, capped in width. The
     /// frame is a GPU texture painted here; the wheel zooms it and the left or
     /// middle button pans it.
-    fn video_region(&self, fill: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn video_region(&self, window: &Window, fill: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
-        let aspect = if self.snapshot.aspect > 0. {
+        let aspect = if self.snapshot.video && self.snapshot.aspect > 0. {
             self.snapshot.aspect as f32
         } else {
             16. / 9.
@@ -681,20 +691,27 @@ impl Workspace {
         let bounds = self.video_view.bounds.clone();
         let zoom = self.video_view.zoom;
         let (pan_x, pan_y) = self.video_view.pan;
+        let stacked_height = (!fill)
+            .then_some(self.video_panel_height)
+            .flatten()
+            .map(|height| height.clamp(120., self.max_video_panel_height(window)));
         let mut area = div()
             .relative()
             .overflow_hidden()
             .w_full()
             .bg(p.inset)
             .when(fill, |area| area.flex_1().min_h_0())
-            .when(!fill, |area| {
-                // A definite width keeps the aspect ratio from measuring
-                // against the card's full width, which would leave the card
-                // hundreds of pixels taller than the picture it holds.
-                area.w(px(560.))
-                    .max_w(gpui_kit::relative(1.))
-                    .mx_auto()
-                    .aspect_ratio(aspect)
+            .when(!fill, |area| match stacked_height {
+                Some(height) => area.h(px(height)),
+                None => {
+                    // A definite width keeps the aspect ratio from measuring
+                    // against the card's full width, which would leave the card
+                    // hundreds of pixels taller than the picture it holds.
+                    area.w(px(560.))
+                        .max_w(gpui_kit::relative(1.))
+                        .mx_auto()
+                        .aspect_ratio(aspect)
+                }
             })
             .on_scroll_wheel(
                 cx.listener(|view, event: &gpui_kit::ScrollWheelEvent, _, cx| {
@@ -1201,7 +1218,7 @@ impl Workspace {
                 }),
             )
             .child(header)
-            .child(self.video_region(fill, cx))
+            .child(self.video_region(window, fill, cx))
             .child(
                 div()
                     .h_flex()

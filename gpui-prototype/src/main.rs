@@ -1477,6 +1477,11 @@ enum WorkspaceResizeDrag {
         start_y: gpui_kit::Pixels,
         start_height: f32,
     },
+    /// Height of the video preview region in stacked (portrait) layouts.
+    VideoPanel {
+        start_y: gpui_kit::Pixels,
+        start_height: f32,
+    },
     /// Width of one fixed column of the subtitle list.
     SubtitleColumn {
         column: SubtitleColumn,
@@ -1526,6 +1531,9 @@ struct Workspace {
     subtitle_grid_width: f32,
     layout_drag: Option<WorkspaceResizeDrag>,
     audio_panel_height: f32,
+    /// Height of the video preview region when stacked above the subtitle card;
+    /// `None` uses the default aspect-ratio height.
+    video_panel_height: Option<f32>,
     /// Width of the left column; `None` splits the body evenly.
     column_split: Option<f32>,
     /// Width of the editor in the wide audio workspace.
@@ -1890,6 +1898,7 @@ impl Workspace {
             subtitle_grid_width: 0.,
             layout_drag: None,
             audio_panel_height: 80.,
+            video_panel_height: None,
             column_split: None,
             subtitle_split: None,
             style_preview_height: 132.,
