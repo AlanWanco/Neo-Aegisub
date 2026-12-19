@@ -1540,6 +1540,7 @@ struct Workspace {
     editor: Entity<EditorState>,
     ass: ass_editor::AssEditor,
     search: Entity<InputState>,
+    line_jump: Entity<InputState>,
     command_search: Entity<InputState>,
     catalog: Arc<Catalog>,
     catalog_refresh: RefreshState,
@@ -1635,6 +1636,7 @@ struct Workspace {
     _host_dialog_events: Vec<Subscription>,
     _editor_events: Subscription,
     _search_events: Subscription,
+    _line_jump_events: Subscription,
 }
 
 impl Workspace {
@@ -1681,6 +1683,21 @@ impl Workspace {
                 .default_value("")
                 .placeholder("筛选文本、角色或样式")
         });
+        let line_jump = cx.new(|cx| InputState::new(window, cx).placeholder("行号"));
+        let line_jump_events = cx.subscribe_in(
+            &line_jump,
+            window,
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let value = input.read(cx).value();
+                    if let Err(message) = view.jump_to_line(value.trim(), window, cx) {
+                        view.status = message;
+                        input.update(cx, |state, cx| state.select_all(window, cx));
+                    }
+                    cx.notify();
+                }
+            },
+        );
         let search_events = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -1883,6 +1900,7 @@ impl Workspace {
             editor,
             ass,
             search,
+            line_jump,
             command_search,
             catalog: Arc::new(Catalog::default()),
             catalog_refresh: RefreshState::Idle,
@@ -1966,6 +1984,7 @@ impl Workspace {
             _host_dialog_events: host_dialog_events,
             _editor_events: editor_events,
             _search_events: search_events,
+            _line_jump_events: line_jump_events,
         }
     }
 

@@ -14,6 +14,7 @@ gpui_kit::assets::icon_assets!(
         Rows3,
         Columns3,
         ArrowUpToLine,
+        Hash,
         Languages,
         Clock3,
         Paperclip,

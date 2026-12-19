@@ -3,6 +3,33 @@ use anyhow::Context as _;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 impl Workspace {
+    pub(super) fn jump_to_line(
+        &mut self,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let lines = &self.snapshot.lines;
+        let row = value.parse::<usize>().ok()
+            .and_then(|n| n.checked_sub(1))
+            .filter(|&i| i < lines.len())
+            .ok_or_else(|| format!("请输入 1 到 {} 之间的行号", lines.len()))?;
+        let index = match &self.subtitle_filter_cache {
+            Some((_, rows)) => rows.binary_search(&row)
+                .map_err(|_| format!("第 {} 行已被筛选隐藏", row + 1))?,
+            None => row,
+        };
+        let id = lines[row].id;
+        self.list_scroll_handle.scroll_to_item_strict_with_offset(
+            index, gpui_kit::ScrollStrategy::Top, 2,
+        );
+        self.claim_key_focus(KeyFocus::Grid, window, cx);
+        self.line_jump.update(cx, |state, cx| state.set_value("", window, cx));
+        self.status = format!("已定位到第 {} 行", row + 1);
+        self.select_lines(id, false, false, cx);
+        Ok(())
+    }
+
     fn select_lines(&mut self, id: i64, extend: bool, toggle: bool, cx: &mut Context<Self>) {
         if extend {
             self.select_range(self.selected_line, id, cx);
@@ -1047,6 +1074,21 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
+                    .child(page::with_tooltip(
+                        div()
+                            .id("subtitle-line-jump-tip")
+                            .w(px(86.))
+                            .flex_shrink_0()
+                            .child(
+                                Input::new(&self.line_jump)
+                                    .id("subtitle-line-jump")
+                                    .aria_label("输入行号，按回车跳转")
+                                    .prefix(Icon::new(IconName::Hash).size(px(13.)))
+                                    .w_full()
+                                    .disabled(lines.is_empty()),
+                            ),
+                        "输入行号，按 Enter 跳转",
+                    ))
                     .child(
                         Button::new("subtitle-columns")
                             .rounded(gpui_kit::px(999.))
