@@ -108,7 +108,7 @@ inline agi::Color OptionColour(std::string const& key) {
 		{"Colour/Subtitle Grid/Active Border", 0xFF5BEF, 0x126C58, 0x7BD7BC},
 		{"Colour/Subtitle Grid/Background/Background", 0xFFFFFF, 0xFFFFFF, 0x242A2B},
 		{"Colour/Subtitle Grid/Background/Comment", 0xD8DEF5, 0xF1F3F7, 0x30343D},
-		{"Colour/Subtitle Grid/Background/Inframe", 0xFFFDEA, 0xF9F4DF, 0x39382B},
+		{"Colour/Subtitle Grid/Background/Inframe", 0xFFFDEA, 0xCEF0E2, 0x224A40},
 		{"Colour/Subtitle Grid/Background/Selected Comment", 0xD3EEEE, 0xE1EBED, 0x30454A},
 		{"Colour/Subtitle Grid/Background/Selection", 0xCEFFE7, 0xDDEFE8, 0x29473E},
 		{"Colour/Subtitle Grid/Collision", 0xFF0000, 0xAE3346, 0xFF9EA8},

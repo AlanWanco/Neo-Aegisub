@@ -422,7 +422,7 @@ impl Workspace {
             "Colour/Subtitle Grid/Background/Selected Comment",
             p.selected,
         );
-        let inframe_bg = appearance.color("Colour/Subtitle Grid/Background/Inframe", p.raised);
+        let inframe_bg = appearance.color("Colour/Subtitle Grid/Background/Inframe", p.inframe);
         let (follow_source, follow_time) = self.active_playback_target();
         let highlight_time = if self.subtitle_follow_playback {
             follow_time
@@ -1356,21 +1356,19 @@ impl Workspace {
                                         .bg(row_bg)
                                         .border_b_1()
                                         .border_color(border)
-                                        .when(!is_active && follow_active && is_in_playback, |row| {
+                                        .when(!is_active && !line.comment && is_in_playback, |row| {
                                             row.child(
                                                 div()
                                                     .ml(px(-14.))
-                                                    .mr(px(12.))
+                                                    .mr(px(11.))
                                                     .h_full()
-                                                    .w(px(2.))
+                                                    .w(px(3.))
                                                     .flex_shrink_0()
                                                     .bg(p.success),
                                             )
                                         })
                                         .when(
-                                            !is_active
-                                                && line.comment
-                                                && !(follow_active && is_in_playback),
+                                            !is_active && line.comment,
                                             |row| {
                                                 // Comments get their own stripe so the
                                                 // tinted background is not the only cue.

@@ -92,6 +92,7 @@ pub struct Palette {
     pub accent: Hsla,
     pub selected: Hsla,
     pub selected_text: Hsla,
+    pub inframe: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
 }
@@ -113,6 +114,7 @@ impl Palette {
             accent: color(0xa7b4ff, 0x425cb3),
             selected: color(0x303c5b, 0xe5eaff),
             selected_text: color(0xe2e8ff, 0x293e83),
+            inframe: color(0x224a40, 0xcef0e2),
             success: color(0x8acbb8, 0x277861),
             warning: color(0xe4bc85, 0x8b5c24),
         }

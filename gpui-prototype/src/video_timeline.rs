@@ -19,6 +19,27 @@ use gpui_kit::assets::IconName;
 /// the pointer arriving rather than as a flicker.
 const SCRUB_SPRING: gpui_kit::SpringConfig = gpui_kit::SpringConfig::new(650., 40., 1.);
 
+pub(super) fn rate_button(id: &'static str, rate: f64, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
+    let next = [50, 100, 150, 200].into_iter().find(|&step| step as f64 > rate * 100.).unwrap_or(50);
+    div().h_flex().p_0p5().rounded_full().bg(Theme::global(cx).muted).child(
+        Button::new(id).small().ghost().rounded_full().px(px(9.)).py(px(3.))
+            .label(format!("{rate}×"))
+            .tooltip("点击切换播放倍速（0.5×、1×、1.5×、2×）")
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.invoke(json!({"op":"command", "name":format!("video/playback/rate/{next}")}), cx);
+            })),
+    )
+}
+
+impl Workspace {
+    pub(super) fn skip_video(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.snapshot.video {
+            let target = self.snapshot.video_time + if forward { 5000 } else { -5000 };
+            self.invoke(json!({"op":"seek", "time_ms":target.max(0)}), cx);
+        }
+    }
+}
+
 pub struct VideoTimeline {
     pub slider: Entity<SliderState>,
     pub dragging: bool,
@@ -26,6 +47,7 @@ pub struct VideoTimeline {
     pub pending_frame: Option<i64>,
     pub resume_after_drag: bool,
     pub hovering_scrubber: bool,
+    pub five_second_arrows: bool,
     _events: Subscription,
 }
 
@@ -61,6 +83,7 @@ impl VideoTimeline {
             pending_frame: None,
             resume_after_drag: false,
             hovering_scrubber: false,
+            five_second_arrows: false,
             _events: events,
         }
     }
@@ -275,7 +298,7 @@ impl VideoTimeline {
         for (id, label, icon, command) in [
             (
                 "previous-keyframe",
-                "上一关键帧",
+                "上一关键帧（右键后退 5 秒）",
                 IconName::SkipBack,
                 "video/frame/prev/keyframe",
             ),
@@ -293,7 +316,7 @@ impl VideoTimeline {
             ),
             (
                 "next-keyframe",
-                "下一关键帧",
+                "下一关键帧（右键前进 5 秒）",
                 IconName::SkipForward,
                 "video/frame/next/keyframe",
             ),
@@ -311,8 +334,7 @@ impl VideoTimeline {
             ),
         ] {
             let enabled = snapshot.video;
-            controls = controls.child(
-                Button::new(id)
+            let button = Button::new(id)
                     .rounded(gpui_kit::px(999.))
                     .small()
                     .px(gpui_kit::px(13.))
@@ -327,12 +349,35 @@ impl VideoTimeline {
                     .tooltip(label)
                     .ghost()
                     .disabled(!enabled)
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(cx.listener(move |view, event: &gpui_kit::ClickEvent, _, cx| {
+                        if matches!(event, gpui_kit::ClickEvent::Mouse(mouse) if mouse.up.button != gpui_kit::MouseButton::Left) {
+                            return;
+                        }
                         view.invoke(json!({"op":"command", "name":command}), cx)
-                    })),
-            );
+                    }));
+            controls = if enabled && id.ends_with("-keyframe") {
+                controls.child(div().child(button).on_mouse_down(
+                    gpui_kit::MouseButton::Right,
+                    cx.listener(move |view, _, window, cx| {
+                        view.claim_key_focus(crate::KeyFocus::Video, window, cx);
+                        view.skip_video(id == "next-keyframe", cx);
+                        cx.stop_propagation();
+                    }),
+                ))
+            } else {
+                controls.child(button)
+            };
         }
         controls = controls.child(div().flex_1()).child(
+            crate::page::toggle_chip(cx, "video-arrow-step",
+                if self.five_second_arrows { "左右键 5 秒" } else { "左右键 1 帧" },
+                self.five_second_arrows, false)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.timeline.five_second_arrows = !view.timeline.five_second_arrows;
+                    view.claim_key_focus(crate::KeyFocus::Video, window, cx);
+                    cx.notify();
+                })),
+        ).child(
             crate::page::toggle_chip(
                 cx,
                 "video-seek-double-click",
@@ -352,6 +397,21 @@ impl VideoTimeline {
                 );
             })),
         );
+        let mut on_screen = String::new();
+        if snapshot.video {
+            use std::fmt::Write;
+            for line in snapshot.lines.iter().filter(|line| {
+                !line.comment && line.start <= snapshot.video_time && snapshot.video_time < line.end
+            }) {
+                if !on_screen.is_empty() {
+                    on_screen.push(',');
+                }
+                let _ = write!(on_screen, "{}", line.row + 1);
+            }
+        }
+        if on_screen.is_empty() {
+            on_screen.push('—');
+        }
         let active = snapshot
             .lines
             .iter()
@@ -381,7 +441,7 @@ impl VideoTimeline {
                                 .text_size(px(11.))
                                 .text_color(p.muted)
                                 .child(format!(
-                                    "{} / {} · 帧 {} / {} · {:.2}×",
+                                    "{} / {} · 帧 {} / {} · {:.2}× · 字幕 #{on_screen}",
                                     format_time(snapshot.video_time),
                                     format_time(snapshot.video_duration),
                                     snapshot.frame,

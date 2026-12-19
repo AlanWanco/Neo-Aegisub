@@ -600,6 +600,11 @@ impl Workspace {
         } else {
             self.key_context(window, cx)
         };
+        if context == "Video" && self.timeline.five_second_arrows && matches!(combo.as_str(), "Left" | "Right") {
+            self.skip_video(combo == "Right", cx);
+            cx.stop_propagation();
+            return;
+        }
         let command = self.catalog.shortcut(context, &combo).or_else(|| {
             let keypad = keypad_name(&key.key)?;
             let alternate = combo.strip_suffix(&name)?;
@@ -698,6 +703,13 @@ impl Workspace {
         let hints: Vec<_> = items
             .iter()
             .filter_map(|(command, text)| {
+                if context == "Video" && self.timeline.five_second_arrows {
+                    match *command {
+                        "video/frame/prev" => return Some((pretty_key("Left"), "后退 5 秒")),
+                        "video/frame/next" => return Some((pretty_key("Right"), "前进 5 秒")),
+                        _ => {}
+                    }
+                }
                 self.catalog
                     .keys(context, command)
                     .map(|key| (pretty_key(key), *text))

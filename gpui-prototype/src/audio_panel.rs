@@ -1995,38 +1995,8 @@ impl AudioPanel {
                     );
                 }),
             );
+        let rates = crate::video_timeline::rate_button("audio-rate-cycle", state.rate, cx);
         let p = Theme::global(cx);
-        // The host protocol takes percent, but `state.rate` is a multiplier;
-        // comparing 1.5 against 150 never matched, so the label stayed on 1×
-        // and every click resent the same 1.5× value.
-        let rate_steps = [("0.5×", 0.5), ("1×", 1.0), ("1.5×", 1.5), ("2×", 2.0)];
-        let current = rate_steps
-            .iter()
-            .position(|(_, rate)| (state.rate - rate).abs() < 0.05)
-            .unwrap_or(1);
-        let next = rate_steps[(current + 1) % rate_steps.len()];
-        let rates = div()
-            .h_flex()
-            .items_center()
-            .p_0p5()
-            .rounded_full()
-            .bg(p.muted)
-            .child(
-                Button::new("audio-rate-cycle")
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
-                    .label(rate_steps[current].0)
-                    .tooltip("点击切换播放倍速")
-                    .ghost()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.audio_action_fast(
-                            json!({"op":"audio_action", "action":"rate", "value":(next.1 * 100.).round() as i64}),
-                            cx,
-                        )
-                    })),
-            );
         let divider = || div().w(px(1.)).h(px(18.)).mx_1().bg(p.border);
         let sound = div()
             .h_flex()

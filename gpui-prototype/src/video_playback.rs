@@ -1050,6 +1050,9 @@ impl Workspace {
             .flex_wrap()
             .items_center()
             .child(
+                crate::video_timeline::rate_button("video-rate-cycle", self.snapshot.playback_rate, cx),
+            )
+            .child(
                 Button::new("video-content-out")
                     .rounded(gpui_kit::px(999.))
                     .small()
