@@ -459,19 +459,12 @@ impl Render for Workspace {
             }
             columns = columns.child({
                 let editor_split = column_handle.map(|handle| (column_width, handle));
-                let p = crate::workspace_theme::Palette::current(cx);
                 let focused = focus_area == KeyFocus::Grid;
                 div()
                     .v_flex()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .when(!split_editor, |card| {
-                        card.overflow_hidden()
-                            .rounded(px(crate::workspace_theme::RADIUS_LG))
-                            .border_1()
-                            .border_color(if focused { p.accent } else { p.border })
-                    })
                     .child(self.render_subtitle_panel(properties_rail, editor_split, focused, cx))
             });
             if !side_by_side {

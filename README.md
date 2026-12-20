@@ -6,6 +6,16 @@ The bug tracker can be found at https://github.com/TypesettingTools/Aegisub/issu
 
 Support is available on [Discord](https://discord.com/invite/AZaVyPr) or [IRC](irc://irc.rizon.net/aegisub).
 
+## Screenshots
+
+### Workspace (Dark)
+
+![Neo Aegisub Workspace (Dark)](docs/screenshots/workspace-dark.png)
+
+| Workspace (Light) | Visual Typesetting |
+| :---: | :---: |
+| ![Neo Aegisub Workspace (Light)](docs/screenshots/workspace-light.png) | ![Neo Aegisub Visual Typesetting](docs/screenshots/visual-typesetting-dark.png) |
+
 ## Building Neo Aegisub
 
 ### Windows
