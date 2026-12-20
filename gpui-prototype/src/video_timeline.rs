@@ -369,6 +369,21 @@ impl VideoTimeline {
             };
         }
         controls = controls.child(div().flex_1()).child(
+            crate::page::toggle_chip(
+                cx,
+                "video-show-keyframes",
+                "显示关键帧",
+                snapshot.video_show_keyframes,
+                false,
+            )
+            .on_click(cx.listener(|view, _, _, cx| {
+                let value = if view.snapshot.video_show_keyframes { "0" } else { "1" };
+                view.preferences_request(
+                    json!({"action":"apply", "fields":{"Video/Slider/Show Keyframes":value}}),
+                    cx,
+                );
+            }))
+        ).child(
             crate::page::toggle_chip(cx, "video-arrow-step",
                 if self.five_second_arrows { "左右键 5 秒" } else { "左右键 1 帧" },
                 self.five_second_arrows, false)
