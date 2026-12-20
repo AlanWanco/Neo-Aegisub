@@ -525,7 +525,13 @@ impl Render for Workspace {
         } else if self.active_panel == Panel::Attachments {
             body = body.child(self.attachments.render(cx));
         } else if self.active_panel == Panel::VideoSettings {
-            body = body.child(self.video_settings.render(cx));
+            let audio_duration_ms = self
+                .snapshot
+                .audio
+                .loaded
+                .then_some(self.snapshot.audio.duration)
+                .filter(|&ms| ms > 0);
+            body = body.child(self.video_settings.render(audio_duration_ms, cx));
         } else if self.active_panel == Panel::Paste {
             body = body.child(self.paste.render(&self.snapshot, cx));
         } else if self.active_panel == Panel::Search {

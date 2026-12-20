@@ -138,7 +138,11 @@ impl VideoSettingsPanel {
         }
     }
 
-    pub fn render(&self, cx: &mut Context<Workspace>) -> impl IntoElement {
+    pub fn render(
+        &self,
+        audio_duration_ms: Option<i64>,
+        cx: &mut Context<Workspace>,
+    ) -> impl IntoElement {
         let p = crate::workspace_theme::Palette::current(cx);
         let disabled = self.loading || !self.initialized;
         let tabs = crate::page::tabs(
@@ -218,17 +222,67 @@ impl VideoSettingsPanel {
             }
             let action = match self.page {
                 VideoPage::Dummy => Some(
-                    Button::new("dummy-video-create")
-                        .icon(IconName::Video)
-                        .rounded(gpui_kit::px(999.))
-                        .small()
-                        .px(gpui_kit::px(13.))
-                        .py(gpui_kit::px(3.))
-                        .label("载入空白视频")
-                        .primary()
-                        .disabled(disabled)
-                        .on_click(
-                            cx.listener(|view, _, _, cx| view.video_settings_request("dummy", cx)),
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("dummy-video-create")
+                                .icon(IconName::Video)
+                                .rounded(gpui_kit::px(999.))
+                                .small()
+                                .px(gpui_kit::px(13.))
+                                .py(gpui_kit::px(3.))
+                                .label("载入空白视频")
+                                .primary()
+                                .disabled(disabled)
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.video_settings_request("dummy", cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("dummy-length-match-audio")
+                                .icon(IconName::AudioLines)
+                                .rounded(gpui_kit::px(999.))
+                                .small()
+                                .px(gpui_kit::px(13.))
+                                .py(gpui_kit::px(3.))
+                                .label(match audio_duration_ms {
+                                    Some(ms) => format!("对齐音频长度 · {}", format_time(ms)),
+                                    None => "对齐音频长度".to_owned(),
+                                })
+                                .disabled(disabled || audio_duration_ms.is_none())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if !view.snapshot.audio.loaded
+                                        || view.snapshot.audio.duration <= 0
+                                    {
+                                        return;
+                                    }
+                                    let fps = view.video_settings.inputs["fps"]
+                                        .read(cx)
+                                        .value()
+                                        .to_string();
+                                    match frames_for_audio_duration(
+                                        &fps,
+                                        view.snapshot.audio.duration,
+                                    ) {
+                                        Some(frames) => {
+                                            view.video_settings.inputs["length"].update(
+                                                cx,
+                                                |state, cx| {
+                                                    state.set_value(frames.to_string(), window, cx)
+                                                },
+                                            );
+                                            view.video_settings.error = None;
+                                        }
+                                        None => {
+                                            view.video_settings.error = Some(
+                                                "帧率无效，无法按音频长度计算持续帧数".to_owned(),
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
                         )
                         .into_any_element(),
                 ),
@@ -432,5 +486,61 @@ impl VideoSettingsPanel {
             );
         }
         panel
+    }
+}
+
+const MIN_DUMMY_FRAMES: i64 = 2;
+const MAX_DUMMY_FRAMES: i64 = 36_000_000;
+
+fn frames_for_audio_duration(fps_text: &str, duration_ms: i64) -> Option<i64> {
+    if duration_ms <= 0 {
+        return None;
+    }
+    let text = fps_text.trim();
+    if let Ok(fps) = text.parse::<f64>() {
+        if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
+            return None;
+        }
+        let frames = ((duration_ms as f64) * fps / 1000.0).ceil();
+        if !frames.is_finite() {
+            return None;
+        }
+        return Some((frames as i64).clamp(MIN_DUMMY_FRAMES, MAX_DUMMY_FRAMES));
+    }
+    let (num_str, den_str) = text.split_once('/')?;
+    if den_str.contains('/') {
+        return None;
+    }
+    let num = num_str.trim().parse::<i64>().ok()?;
+    let den = den_str.trim().parse::<i64>().ok()?;
+    if num <= 0 || den <= 0 || num > den.saturating_mul(1000) {
+        return None;
+    }
+    let frames = (duration_ms as u128)
+        .checked_mul(num as u128)?
+        .div_ceil((den as u128).checked_mul(1000)?);
+    Some((frames.min(MAX_DUMMY_FRAMES as u128) as i64).clamp(MIN_DUMMY_FRAMES, MAX_DUMMY_FRAMES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frames_for_audio_duration;
+
+    #[test]
+    fn computes_frames_for_fractional_and_decimal_fps() {
+        assert_eq!(frames_for_audio_duration("24000/1001", 1001), Some(24));
+        assert_eq!(frames_for_audio_duration("24000/1001", 60_000), Some(1439));
+        assert_eq!(frames_for_audio_duration("25", 1000), Some(25));
+        assert_eq!(frames_for_audio_duration("23.976", 60_000), Some(1439));
+    }
+
+    #[test]
+    fn clamps_and_rejects_invalid_inputs() {
+        assert_eq!(frames_for_audio_duration("24", 1), Some(2));
+        assert_eq!(frames_for_audio_duration("0", 1000), None);
+        assert_eq!(frames_for_audio_duration("1001", 1000), None);
+        assert_eq!(frames_for_audio_duration("24000/0", 1000), None);
+        assert_eq!(frames_for_audio_duration("abc", 1000), None);
+        assert_eq!(frames_for_audio_duration("24", 0), None);
     }
 }
