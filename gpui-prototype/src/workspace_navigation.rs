@@ -198,7 +198,6 @@ impl Workspace {
             eprintln!("Could not open tool window: {error:#}");
             return;
         }
-        self.sidebar_selected = panel;
         cx.notify();
     }
 
@@ -263,7 +262,8 @@ impl Workspace {
         let available = window.viewport_size().width - px(sidebar_width + 3. * WINDOW_BUTTON_WIDTH);
         let actions = if self.video_popped { 720. } else { 620. };
         let icons_only = available < px(actions + 48.);
-        let dropdown = sidebar_width == 0. || available < px(actions + 660.);
+        // Text-only menus need less room than the former icon-and-label buttons.
+        let dropdown = sidebar_width == 0. || available < px(actions + 480.);
         for section in (!dropdown).then(|| self.catalog.main_menus()).unwrap_or_default() {
             let weak = cx.weak_entity();
             let refresh_weak = weak.clone();
@@ -628,14 +628,12 @@ impl Workspace {
         let toggle_label = if collapsed { "展开侧栏" } else { "折叠侧栏" };
         let geometry = self.sidebar_rows.borrow();
         let mut row_index = 0usize;
-        let selected_index = PANEL_GROUPS.iter().flat_map(|(_, panels)| panels.iter())
-            .position(|panel| *panel == self.sidebar_selected).unwrap_or(0);
-        let indicator_top = geometry.first().zip(geometry.get(selected_index))
-            .map(|(first, selected)| selected.origin.y - first.origin.y);
+        let indicator_top = self.sidebar_hover_row.and_then(|index| {
+            Some(f32::from(geometry.get(index)?.origin.y - geometry.first()?.origin.y))
+        });
         drop(geometry);
-        let indicator_y = gpui_kit::base::spring("sidebar-selection-y",
-            indicator_top.map_or(0., f32::from),
-            gpui_kit::base::Spring::new(Duration::from_millis(280)).with_damping(0.85), window, cx);
+        let indicator_y = indicator_top.map(|top| gpui_kit::base::transition("sidebar-hover-y", top,
+            gpui_kit::base::Transition::new(Duration::from_millis(240)), window, cx));
         let mut navigation = div()
             .id("workspace-navigation")
             .v_flex()
@@ -658,7 +656,7 @@ impl Workspace {
                     .child(group),
             ));
             for &panel in panels {
-                let selected = self.sidebar_selected == panel;
+                let selected = panel == Panel::Subtitles;
                 let content = div().h_flex().w_full().items_center().gap_2()
                     .child(Icon::new(panel.icon()).size(px(15.)))
                     .when(collapsed, |row| row.justify_center())
@@ -668,9 +666,7 @@ impl Workspace {
                     .small()
                     .px(gpui_kit::px(13.))
                     .py(gpui_kit::px(3.))
-                    .ghost()
-                    .when(selected && indicator_top.is_none(), |button| button.bg(p.selected))
-                    .when(selected, |button| button.text_color(p.accent))
+                    .custom(ButtonCustomVariant::new(cx).foreground(if selected { p.accent } else { p.text }))
                     .accessibility_label(panel.label())
                     .tooltip(panel.label())
                     .w_full()
@@ -683,17 +679,28 @@ impl Workspace {
                 let rows = self.sidebar_rows.clone();
                 let index = row_index;
                 row_index += 1;
-                let mut row = div().relative().w_full().on_prepaint(move |bounds, window, _| {
-                    let mut rows = rows.borrow_mut();
-                    if rows.len() <= index { rows.resize(index + 1, Default::default()); }
-                    if rows[index] != bounds {
-                        rows[index] = bounds;
-                        window.request_animation_frame();
-                    }
-                });
-                if index == 0 && indicator_top.is_some() {
+                let mut row = div().id(("sidebar-row", index)).relative().w_full()
+                    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                        if *hovered {
+                            view.sidebar_hover_row = (!selected).then_some(index);
+                        } else if view.sidebar_hover_row == Some(index) {
+                            view.sidebar_hover_row = None;
+                        } else {
+                            return;
+                        }
+                        cx.notify();
+                    }))
+                    .on_prepaint(move |bounds, window, _| {
+                        let mut rows = rows.borrow_mut();
+                        if rows.len() <= index { rows.resize(index + 1, Default::default()); }
+                        if rows[index] != bounds {
+                            rows[index] = bounds;
+                            window.request_animation_frame();
+                        }
+                    });
+                if let (0, Some(y)) = (index, indicator_y) {
                     row = row.child(div().absolute().left_0().w_full().h(px(36.))
-                        .rounded_full().bg(p.selected).top(px(indicator_y)));
+                        .rounded_full().bg(p.selected).top(px(y)));
                 }
                 let row = row.child(button);
                 navigation = navigation.child(row);

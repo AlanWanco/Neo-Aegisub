@@ -1297,7 +1297,7 @@ impl Workspace {
                                     .rounded(px(999.))
                                     .ghost()
                                     .label("水平排布")
-                                    .tooltip("视频在上，字幕在下，拖动分隔条调整高度")
+                                    .tooltip("视频在上，下方并排显示文本编辑和字幕列表，拖动分隔条调整大小")
                                     .toggled(self.horizontal_video)
                                     .selected(self.horizontal_video)
                                     .on_click(cx.listener(|view, _, _, cx| {

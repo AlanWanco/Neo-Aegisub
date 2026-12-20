@@ -309,18 +309,19 @@ impl Render for Workspace {
             let wide = width >= 1080.;
             let horizontal = self.horizontal_video_active();
             let side_by_side = show_video && wide && !horizontal;
-            let split_editor = show_audio
-                && !show_video
-                && wide
-                && viewport.width >= viewport.height
-                && window.display(cx).is_none_or(|display| {
-                    let size = display.bounds().size;
-                    size.width >= size.height
-                });
             let sidebar = if self.detached.is_some() { 0. } else { sidebar_width };
+            let split_width = width - sidebar - 28.; // Padding, two gaps and divider.
+            let split_editor = if horizontal {
+                split_width >= 420. + 500.
+            } else {
+                show_audio && !show_video && wide && viewport.width >= viewport.height
+                    && window.display(cx).is_none_or(|display| {
+                        let size = display.bounds().size;
+                        size.width >= size.height
+                    })
+            };
             let body_width = (width - sidebar - 48.).max(320.);
             let column_width = if split_editor {
-                let split_width = width - sidebar - 28.; // Padding, two gaps and divider.
                 self.subtitle_split
                     .unwrap_or(split_width * 0.55)
                     .clamp(420., (split_width - 500.).max(420.))

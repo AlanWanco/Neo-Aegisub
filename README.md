@@ -1,69 +1,82 @@
 # Neo Aegisub
 
-For binaries and general information [see the homepage](http://aegisub.org).
+Neo Aegisub is a desktop subtitle editor for Windows, macOS and Linux. It pairs the [Aegisub](https://github.com/TypesettingTools/Aegisub) subtitle engine with a Rust workspace built on GPUI.
 
-The bug tracker can be found at https://github.com/TypesettingTools/Aegisub/issues.
-
-Support is available on [Discord](https://discord.com/invite/AZaVyPr) or [IRC](irc://irc.rizon.net/aegisub).
+[Download a development build](#development-builds) · [Build from source](#building-neo-aegisub) · [Developer documentation](docs/developer_docs.md)
 
 ## Screenshots
 
-### Workspace (Dark)
-
-![Neo Aegisub Workspace (Dark)](docs/screenshots/workspace-dark.png)
+![Dark workspace with video preview, audio waveform, subtitle editor and timing grid](docs/screenshots/workspace-dark.png)
 
 | Workspace (Light) | Visual Typesetting |
 | :---: | :---: |
 | ![Neo Aegisub Workspace (Light)](docs/screenshots/workspace-light.png) | ![Neo Aegisub Visual Typesetting](docs/screenshots/visual-typesetting-dark.png) |
 
+## Working with subtitles
+
+- **Timing** — Read dialogue directly on the waveform and change playback speed while keeping voices at their original pitch.
+- **Video preview** — Place video beside the editor or above it. In the stacked layout, drag the divider to adjust the preview height. The picture fits the width and stays aligned to the bottom so you can see subtitles even when the top is cropped.
+- **Navigation** — Collapse the sidebar to an icon strip and use the same button to expand it. In portrait windows, open the three-line menu to reach the sidebar tools. Windows and Linux also fold the main menus into this button when space runs out. macOS keeps the native menu bar.
+
+## Development builds
+
+Sign in to GitHub, open a recent [Meson CI run](https://github.com/AlanWanco/Neo-Aegisub/actions/workflows/ci.yml) and scroll to **Artifacts**. Each platform builds independently. If a run fails, check the job for your platform.
+
+| Platform | Artifact |
+| --- | --- |
+| Windows x64 | `Windows MSVC Release - portable` |
+| Windows ARM64 | `Windows ARM64 Release - portable` |
+| macOS on Apple Silicon | `macOS arm64 Release - ad-hoc installer` |
+| Linux x86-64 | `Ubuntu Release - linux binary` |
+| Linux ARM64 | `Ubuntu ARM64 Release - linux binary` |
+
+On Windows, extract the GitHub download and the portable ZIP inside it. Keep the extracted files together and launch `aegisub.exe`.
+
 ## Building Neo Aegisub
+
+Install Git, Python 3, a current stable Rust toolchain with Cargo, Meson, Ninja and CMake. Follow the platform instructions below from the repository root. The first build downloads dependencies.
+
+```bash
+git clone https://github.com/AlanWanco/Neo-Aegisub.git
+cd Neo-Aegisub
+```
+
+Cargo builds the GPUI frontend. Meson builds the C++ host and uses `gpui_frontend` to install the matching frontend beside it. Start the host (`aegisub`) to open the workspace. The commands below assume Cargo's default target directory.
 
 ### Windows
 
-Prerequisites:
+Install Visual Studio with the Desktop development with C++ workload and Windows SDK. Add [GNU gettext](https://mlocati.github.io/articles/gettext-iconv-windows.html) to `PATH` for translations. Run these commands in an x64 Visual Studio Developer PowerShell.
 
-1. Visual Studio (Community edition of any recent version is fine, needs the Windows SDK included)
-2. Python 3
-3. Meson
-4. CMake
+```powershell
+cargo build --release --locked --manifest-path gpui-prototype/Cargo.toml
+$frontend = "$PWD\gpui-prototype\target\release\aegisub-gpui-prototype.exe"
+meson setup build --buildtype=release -Ddefault_library=static -Dgpui_default=true "-Dgpui_frontend=$frontend"
+Copy-Item $frontend build\
+meson compile -C build
+```
 
-There are a few optional dependencies that must be installed and on your PATH:
+For a portable ZIP, put `7z.exe` on `PATH` and run the following commands. The installer target also requires Inno Setup (`iscc.exe`). See the [CI workflow](.github/workflows/ci.yml) for the full x64 and ARM64 dependency options.
 
-1. msgfmt, to build the translations (installing from https://mlocati.github.io/articles/gettext-iconv-windows.html seems to be the easiest option)
-2. InnoSetup, to build the regular installer (iscc.exe on your PATH)
-3. 7zip, to build the regular installer (7z.exe on your PATH)
+```powershell
+.\tools\win-installer-setup.ps1 "$PWD\build" "$PWD" x64 -PrepareOnly
+ninja -C build win-portable
+```
 
-All other dependencies are either stored in the repository or are included as submodules.
+To build the installer, run `meson compile -C build win-installer`.
 
-Building:
+### macOS
 
-1. Clone Neo Aegisub's repository: `git clone https://github.com/TypesettingTools/Aegisub.git`
-2. From the Visual Studio "x64 Native Tools Command Prompt", generate the build directory: `meson build -Ddefault_library=static` (if building for release, add `--buildtype=release`)
-3. Build with `cd build` and `ninja`
+Use Apple Silicon with the Xcode command line tools and Homebrew. For a local build with Homebrew libraries, run the following commands.
 
-You should now have a binary: `aegisub.exe`.
-
-Installer:
-
-You can generate the installer with `ninja win-installer` after a successful build. This assumes a working internet connection and installation of the optional dependencies.
-
-You can generate the portable zip with `ninja win-portable` after a successful build.
-
-### OS X
-
-A vaguely recent version of Xcode and the corresponding command-line tools are required.
-
-For personal usage, you can use pip and homebrew to install almost all of Neo Aegisub's dependencies:
-
-    pip3 install meson      # or brew install meson if you installed Python via brew
-    brew install cmake ninja pkg-config  libass boost zlib ffms2 fftw hunspell uchardet
-    export LDFLAGS="-L/usr/local/opt/icu4c/lib"
-    export CPPFLAGS="-I/usr/local/opt/icu4c/include"
-    export PKG_CONFIG_PATH="/usr/local/opt/icu4c/lib/pkgconfig"
-
-When compiling on Apple Silicon, replace `/usr/local` with `/opt/homebrew`.
-
-Once the dependencies are installed, build Neo Aegisub with `meson build && meson compile -C build`.
+```bash
+brew install meson cmake ninja pkg-config libass boost zlib ffms2 fftw hunspell uchardet icu4c mpv
+export PKG_CONFIG_PATH="$(brew --prefix icu4c)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cargo build --release --locked --manifest-path gpui-prototype/Cargo.toml
+frontend="$PWD/gpui-prototype/target/release/aegisub-gpui-prototype"
+meson setup build -Dgpui_default=true -Dgpui_frontend="$frontend"
+cp "$frontend" build/
+meson compile -C build
+```
 
 #### Build a local DMG
 
@@ -80,8 +93,10 @@ meson setup build_static \
   -Ddefault_library=static \
   -Dbuildtype=debugoptimized \
   -Dbuild_osx_bundle=true \
+  -Dgpui_default=true -Dgpui_frontend="$frontend" \
   -Dmacos_deployment_target="${deployment_target}" \
   --force-fallback-for=boost
+cp "$frontend" build_static/
 meson compile -C build_static
 meson test -C build_static --verbose
 export AEGISUB_BUNDLE_SIGNATURE=-
@@ -89,72 +104,42 @@ meson compile osx-bundle -C build_static
 meson compile osx-build-dmg -C build_static
 ```
 
-### Linux or other
+### Linux
 
-#### Build dependencies for Debian-based systems
+On Ubuntu, install the native dependencies and build both executables.
 
-```
-compiler:    build-essential
-pkgconfig:   pkg-config  or  pkgconf
-meson:       meson ninja-build
-gettext:     gettext intltool
-fontconfig:  libfontconfig1-dev
-libass:      libass-dev
-boost:       libboost-chrono-dev libboost-locale-dev libboost-regex-dev libboost-system-dev libboost-thread-dev
-zlib:        zlib1g-dev
-ICU:         icu-devtools libicu-dev
-pulse-audio: libpulse-dev
-ALSA:        libasound2-dev
-OpenAL:      libopenal-dev
-ffms2:       libffms2-dev
-fftw3:       libfftw3-dev
-hunspell:    libhunspell-dev
-uchardet:    libuchardet-dev
-libcurl:     libcurl4-openssl-dev  or  libcurl4-gnutls-dev
-opengl:      libgl1-mesa-dev
-gtest:       libgtest-dev
-gmock:       libgmock-dev
-```
-
-I.e. to install on Ubuntu 24.04 run this command:
-``` bash
-sudo apt install build-essential pkg-config meson ninja-build gettext intltool libfontconfig1-dev libass-dev libboost-chrono-dev libboost-locale-dev libboost-regex-dev libboost-system-dev libboost-thread-dev zlib1g-dev icu-devtools libicu-dev libpulse-dev libasound2-dev libopenal-dev libffms2-dev libfftw3-dev libhunspell-dev libuchardet-dev libcurl4-gnutls-dev libgl1-mesa-dev libgtest-dev libgmock-dev
-```
-
-#### Build Neo Aegisub
-
-``` bash
-meson setup build --prefix=/usr/local --buildtype=release --strip -Dsystem_luajit=false -Ddefault_library=static
+```bash
+sudo apt install build-essential pkg-config meson ninja-build cmake gettext intltool \
+  libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfreetype6-dev \
+  libfontconfig1-dev libass-dev libboost-all-dev zlib1g-dev icu-devtools libicu-dev \
+  libpulse-dev libasound2-dev libopenal-dev libffms2-dev libfftw3-dev libhunspell-dev \
+  libuchardet-dev libcurl4-gnutls-dev libgl1-mesa-dev libgtest-dev libgmock-dev
+cargo build --release --locked --manifest-path gpui-prototype/Cargo.toml
+frontend="$PWD/gpui-prototype/target/release/aegisub-gpui-prototype"
+meson setup build --prefix=/usr/local --buildtype=release --strip -Db_pch=false \
+  -Dsystem_luajit=false -Ddefault_library=static -Dgpui_default=true -Dgpui_frontend="$frontend"
+cp "$frontend" build/
 meson compile -C build
-meson install -C build --skip-subprojects luajit
+sudo meson install -C build --skip-subprojects luajit
 ```
 
 #### Packaging
-If you are packaging Neo Aegisub for a Linux distribution, here are a few things you may need to know:
-- Neo Aegisub depends on LuaJIT and *requires* LuaJIT to be build with Lua 5.2 compatibility enabled.
-  We are aware that most distributions do not compile LuaJIT with this flag, and that this complicates packaging for them, see https://github.com/TypesettingTools/Aegisub/issues/239 for a detailed discussion of the situation.
+Use LuaJIT with Lua 5.2 compatibility enabled. The command above selects the bundled LuaJIT subproject because some distributions disable this option. See [the upstream packaging discussion](https://github.com/TypesettingTools/Aegisub/issues/239) for details.
 
-  Like for its other dependencies, Neo Aegisub includes a meson subproject for LuaJIT that can be used to statically link a version of LuaJIT with 5.2 compatibility.
-  For distributions that do not allow downloading additional sources at build time, the downloaded LuaJIT subproject is included in the source tarballs distributed with releases.
-- When linked against libstdc++, Neo Aegisub needs libstdc++ 6.0.32 or later due to https://gcc.gnu.org/bugzilla/show_bug.cgi?id=95048.
-  Neo Aegisub's tests will detect this bug, but if you're not running tests on packaging you'll need to make sure the libstdc++ version is recent enough.
+When linking against libstdc++, use version 6.0.32 or later to avoid [GCC bug 95048](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=95048). Check the version explicitly if you skip the test suite.
 
-The following commands are an example for how to build Neo Aegisub with the goal of creating a distribution package:
+For a distribution build with Meson downloads disabled, prepare the LuaJIT sources and install the other build dependencies in advance. Use the `frontend` path from the Linux build above.
 
 ```bash
-meson subprojects download luajit              # Or use the tarball
+meson subprojects download luajit
 meson subprojects packagefiles --apply luajit
-
-meson setup builddir --wrap-mode=nodownload --prefix=/usr --buildtype=release -Dsystem_luajit=false -Ddefault_library=static -Dtests=false
-
+meson setup builddir --wrap-mode=nodownload --prefix=/usr --buildtype=release \
+  -Dsystem_luajit=false -Ddefault_library=static -Dtests=false \
+  -Dgpui_default=true -Dgpui_frontend="$frontend"
 meson compile -C builddir
 meson install -C builddir --skip-subprojects luajit
 ```
 
-## Developer Documenation
-Some documentation for developers is available in [docs/developer_docs.md](docs/developer_docs.md).
-
 ## License
 
-All files in this repository are licensed under various GPL-compatible BSD-style licenses; see LICENCE and the individual source files for more information.
-The official Windows and OS X builds are GPLv2 due to including fftw3.
+See [LICENCE](LICENCE) and the individual source files for license terms. Official Windows and macOS builds that include FFTW3 are distributed under GPLv2.
