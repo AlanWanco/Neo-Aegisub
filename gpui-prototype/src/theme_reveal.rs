@@ -11,7 +11,7 @@ use std::{
 };
 
 const EXPAND: Duration = Duration::from_millis(420);
-const FEATHER: f32 = 26.;
+const FEATHER: f32 = 80.;
 
 #[derive(Default)]
 pub struct ThemeReveal {
