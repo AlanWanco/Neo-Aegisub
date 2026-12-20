@@ -110,7 +110,6 @@ std::vector<std::string> choices(std::string const& name) {
 	}
 	if (name == "Video/PlayRes Mismatch") return {"从不", "询问", "总是重采样"};
 	if (name == "Video/No LayoutRes in Script") return {"从不", "询问", "总是设置", "总是使用脚本分辨率"};
-	if (name == "Video/LayoutRes Mismatch") return {"从不", "比例变化时", "总是"};
 	if (name == "Video/No YCbCr Matrix in Script" || name == "Video/YCbCr Matrix Mismatch") return {"从不", "询问", "总是设置"};
 	if (name == "Subtitle Format/EBU STL/TV Standard") return {"23.976 (标记为 24)", "24", "25 (PAL)", "29.97 非丢帧 (标记为 30)", "29.97 丢帧", "30 (NTSC 单色)"};
 	if (name == "Subtitle Format/EBU STL/Text Encoding") return {"ISO 6937-2", "ISO 8859-5 西里尔", "ISO 8859-6 阿拉伯", "ISO 8859-7 希腊", "ISO 8859-8 希伯来", "UTF-8 (非标准)"};

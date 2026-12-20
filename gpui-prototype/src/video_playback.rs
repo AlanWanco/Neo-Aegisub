@@ -242,6 +242,7 @@ impl Workspace {
         if let Some(old) = self.video_view.image.take() {
             cx.drop_image(old, None);
         }
+        self.manual_video_transform = false;
         self.video_view.serial = -1;
         self.video_view.frame = -1;
         self.video_view.retries = 0;
@@ -250,6 +251,36 @@ impl Workspace {
         self.video_view.pan = (0., 0.);
         self.video_view.pan_drag = None;
         self.video_view.screenshot_hold = None;
+    }
+
+    pub(super) fn horizontal_video_active(&self) -> bool {
+        self.horizontal_video
+            && self.active_panel == Panel::Subtitles
+            && self.show_video
+            && !self.show_audio
+            && !self.video_popped
+    }
+
+    fn bottom_fit(&self) -> bool {
+        self.horizontal_video_active() && !self.manual_video_transform
+    }
+
+    pub(super) fn video_transform(&self) -> (f32, (f32, f32)) {
+        if self.bottom_fit() {
+            bottom_width_transform(
+                *self.video_view.bounds.borrow(),
+                self.snapshot.aspect as f32,
+            )
+        } else {
+            (self.video_view.zoom, self.video_view.pan)
+        }
+    }
+
+    fn begin_manual_transform(&mut self) {
+        if self.bottom_fit() {
+            (self.video_view.zoom, self.video_view.pan) = self.video_transform();
+            self.manual_video_transform = true;
+        }
     }
 
     /// Ratio between the fitted picture and the frame's native pixels.
@@ -268,15 +299,13 @@ impl Workspace {
     /// Zoom shown to the user, relative to the frame's native pixels; the
     /// internal `zoom` value remains relative to the fitted picture.
     fn video_zoom_percent(&self) -> f32 {
-        self.video_fit_scale()
-            .map_or(self.video_view.zoom * 100., |scale| {
-                self.video_view.zoom * scale * 100.
-            })
+        self.video_transform().0 * self.video_fit_scale().unwrap_or(1.) * 100.
     }
 
     /// Zooms the picture by `steps` wheel notches; going back to the fit
     /// recentres it. The lower bound leaves room for small sources at 100%.
     pub(super) fn video_zoom_by(&mut self, steps: f32, cx: &mut Context<Self>) {
+        self.begin_manual_transform();
         let view = &mut self.video_view;
         view.zoom = (view.zoom * 1.10_f32.powf(steps)).clamp(0.125, 10.);
         if view.zoom <= 1. {
@@ -286,6 +315,7 @@ impl Workspace {
     }
 
     fn video_fit_window(&mut self, cx: &mut Context<Self>) {
+        self.manual_video_transform = self.horizontal_video_active();
         self.video_view.zoom = 1.;
         self.video_view.pan = (0., 0.);
         cx.notify();
@@ -293,6 +323,11 @@ impl Workspace {
 
     /// Fits the picture width to the playback viewport, allowing vertical cropping.
     fn video_fit_width(&mut self, cx: &mut Context<Self>) {
+        if self.horizontal_video_active() {
+            self.manual_video_transform = false;
+            cx.notify();
+            return;
+        }
         let Some((source_width, _)) = self.video_view.source_size else {
             return;
         };
@@ -312,6 +347,7 @@ impl Workspace {
         let Some(scale) = self.video_fit_scale() else {
             return;
         };
+        self.manual_video_transform = self.horizontal_video_active();
         self.video_view.zoom = (percent / 100. / scale).clamp(0.125, 10.);
         self.video_view.pan = (0., 0.);
         cx.notify();
@@ -434,7 +470,8 @@ impl Workspace {
         }
         // Playback does not need editing handles. Keep it on the native
         // renderer instead of copying every decoded frame through the bridge.
-        let fit = self.video_view.zoom == 1. && self.video_view.pan == (0., 0.);
+        let (zoom, view_pan) = self.video_transform();
+        let fit = zoom == 1. && view_pan == (0., 0.);
         let overlay = (self.active_panel == Panel::Visual
             && self.visual.view_tool == ViewTool::Edit
             && !self.snapshot.playing)
@@ -467,12 +504,9 @@ impl Workspace {
             bounds
         };
         let picture = fitted_picture(viewport, self.snapshot.aspect as f32);
-        let zoom = self.video_view.zoom;
         let pan = (
-            self.video_view.pan.0 * f32::from(bounds.size.width)
-                / (f32::from(picture.size.width) * zoom),
-            self.video_view.pan.1 * f32::from(bounds.size.height)
-                / (f32::from(picture.size.height) * zoom),
+            view_pan.0 * f32::from(bounds.size.width) / (f32::from(picture.size.width) * zoom),
+            view_pan.1 * f32::from(bounds.size.height) / (f32::from(picture.size.height) * zoom),
         );
         surface.set_view(self.snapshot.aspect, zoom, pan);
         self.native_visible = wants;
@@ -494,12 +528,7 @@ impl Workspace {
         if self.native_visible
             && let Some(layer) = self.subtitle_layer.as_mut()
         {
-            let picture = transformed_picture(
-                bounds,
-                self.snapshot.aspect as f32,
-                zoom,
-                self.video_view.pan,
-            );
+            let picture = transformed_picture(bounds, self.snapshot.aspect as f32, zoom, view_pan);
             layer.place(
                 viewport,
                 picture,
@@ -756,9 +785,14 @@ impl Workspace {
         let bounds = self.video_view.bounds.clone();
         let zoom = self.video_view.zoom;
         let (pan_x, pan_y) = self.video_view.pan;
+        let bottom_fit = self.bottom_fit();
         let stacked_height = (!fill)
             .then_some(self.video_panel_height)
             .flatten()
+            .or_else(|| {
+                self.horizontal_video_active()
+                    .then(|| f32::from(window.viewport_size().height) * 0.4)
+            })
             .map(|height| height.clamp(120., self.max_video_panel_height(window)));
         let mut area = div()
             .relative()
@@ -808,14 +842,14 @@ impl Workspace {
                             }
                             ViewTool::Pan => {}
                         }
-                    } else if view.video_view.zoom <= 1. {
+                    } else if view.video_transform().0 <= 1. {
                         return;
                     }
                     view.video_view.pan_drag = Some((
                         gpui_kit::MouseButton::Left,
                         f32::from(event.position.x),
                         f32::from(event.position.y),
-                        view.video_view.pan,
+                        view.video_transform().1,
                     ));
                 }),
             )
@@ -830,7 +864,7 @@ impl Workspace {
                         gpui_kit::MouseButton::Middle,
                         f32::from(event.position.x),
                         f32::from(event.position.y),
-                        view.video_view.pan,
+                        view.video_transform().1,
                     ));
                 }),
             )
@@ -845,6 +879,7 @@ impl Workspace {
                         view.video_view.pan_drag = None;
                         return;
                     }
+                    view.begin_manual_transform();
                     let area = *view.video_view.bounds.borrow();
                     let width = f32::from(area.size.width).max(1.);
                     let height = f32::from(area.size.height).max(1.);
@@ -920,9 +955,18 @@ impl Workspace {
         };
         area = area.child(
             canvas(
-                move |area, _, _| *bounds.borrow_mut() = area,
+                move |area, window, _| {
+                    if bounds.replace(area) != area {
+                        window.request_animation_frame();
+                    }
+                },
                 move |bounds, (), window, _| {
-                    let picture = transformed_picture(bounds, aspect, zoom, (pan_x, pan_y));
+                    let (zoom, pan) = if bottom_fit {
+                        bottom_width_transform(bounds, aspect)
+                    } else {
+                        (zoom, (pan_x, pan_y))
+                    };
+                    let picture = transformed_picture(bounds, aspect, zoom, pan);
                     if let Some(video) = video {
                         let _ = window.paint_image(
                             bounds,
@@ -1177,6 +1221,7 @@ impl Workspace {
                                             let area = *view.video_view.bounds.borrow();
                                             let width = f32::from(area.size.width).max(1.);
                                             let height = f32::from(area.size.height).max(1.);
+                                            view.begin_manual_transform();
                                             view.video_view.pan.0 += dx / width;
                                             view.video_view.pan.1 += dy / height;
                                             cx.notify();
@@ -1243,6 +1288,28 @@ impl Workspace {
                     .when(self.snapshot.video, |title| {
                         title.child(self.render_screenshot_button(cx))
                     })
+                    .when(
+                        self.active_panel == Panel::Subtitles && !self.show_audio,
+                        |title| {
+                            title.child(
+                                Button::new("horizontal-video-layout")
+                                    .small()
+                                    .rounded(px(999.))
+                                    .ghost()
+                                    .label("水平排布")
+                                    .tooltip("视频在上，字幕在下，拖动分隔条调整高度")
+                                    .toggled(self.horizontal_video)
+                                    .selected(self.horizontal_video)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.horizontal_video = !view.horizontal_video;
+                                        view.manual_video_transform = false;
+                                        view.video_view.zoom = 1.;
+                                        view.video_view.pan = (0., 0.);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
             })
             .when(self.snapshot.video, |row| row.child(controls));
         // The seek bar is not built here: `Timeline::render` owns it so it can

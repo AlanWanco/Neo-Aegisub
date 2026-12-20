@@ -24,7 +24,7 @@ impl Render for Workspace {
         let compact = self.sidebar_collapsed
             .unwrap_or(f32::from(window.viewport_size().width) < 1150.);
         let sidebar_width = gpui_kit::base::spring("workspace-sidebar-width",
-            if compact { 60_f32 } else { 164_f32 },
+            if !compact { 164_f32 } else if cfg!(target_os = "macos") { 80. } else { 60. },
             gpui_kit::base::Spring::new(Duration::from_millis(280)).with_damping(0.85),
             window, cx);
         let focus_area = self.focus_area(window, cx);
@@ -190,6 +190,10 @@ impl Render for Workspace {
                                     start_y,
                                     start_height,
                                 } => {
+                                    if view.horizontal_video_active() {
+                                        view.manual_video_transform = false;
+                                        view.video_view.pan_drag = None;
+                                    }
                                     let max_height = view.max_video_panel_height(window);
                                     view.video_panel_height = Some(
                                         (start_height + f32::from(event.position.y - start_y))
@@ -287,7 +291,8 @@ impl Render for Workspace {
             let viewport = window.viewport_size();
             let width = f32::from(viewport.width);
             let wide = width >= 1080.;
-            let side_by_side = show_video && wide;
+            let horizontal = self.horizontal_video_active();
+            let side_by_side = show_video && wide && !horizontal;
             let split_editor = show_audio
                 && !show_video
                 && wide
@@ -340,7 +345,7 @@ impl Render for Workspace {
                     .id("video-panel-resize-handle")
                     .aria_label("调整视频预览高度")
                     .role(gpui_kit::Role::Splitter)
-                    .h(px(4.))
+                    .h(px(if horizontal { 8. } else { 4. }))
                     .w_full()
                     .flex_shrink_0()
                     .h_flex()
@@ -351,9 +356,8 @@ impl Render for Workspace {
                     .on_mouse_down(
                         gpui_kit::MouseButton::Left,
                         cx.listener(|view, event: &gpui_kit::MouseDownEvent, _, cx| {
-                            let start_height = view.video_panel_height.unwrap_or_else(|| {
-                                f32::from(view.video_view.bounds.borrow().size.height).max(120.)
-                            });
+                            let start_height =
+                                f32::from(view.video_view.bounds.borrow().size.height).max(120.);
                             view.layout_drag = Some(WorkspaceResizeDrag::VideoPanel {
                                 start_y: event.position.y,
                                 start_height,
@@ -646,11 +650,17 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .when(!cfg!(target_os = "macos") && !detached, |bar| {
-                        bar.child(self.render_legacy_menus(window, cx))
-                    })
-                    .when(self.snapshot.show_toolbar && !detached, |v| {
-                        v.child(self.render_toolbar(cx))
+                    .when(!detached, |bar| {
+                        if cfg!(target_os = "macos") {
+                            bar.when(self.snapshot.show_toolbar, |bar| {
+                                bar.child(gpui_kit::component::TitleBar::new()
+                                    .pl_0().h(px(42.)).bg(p.surface)
+                                    .child(self.render_toolbar(cx)))
+                            })
+                        } else {
+                            bar.child(self.render_legacy_menus(window, cx))
+                                .when(self.snapshot.show_toolbar, |bar| bar.child(self.render_toolbar(cx)))
+                        }
                     })
                     // A detached window has no chrome around the page, so the
                     // page's own padding is all that keeps content off the edge.
@@ -715,7 +725,6 @@ impl Render for Workspace {
         }
         let notice = self.notices[0].clone();
         let remaining = self.notices.len() - 1;
-        let suppress_checked = self.notice_suppress && !notice.suppress.is_empty();
         let card = div()
             .id("host-notice")
             .w(px(520.))
@@ -830,7 +839,6 @@ impl Render for Workspace {
                                         .py(px(3.))
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.save_document(false, view.notices[0].action, cx);
-                                            view.notice_suppress = false;
                                             if !view.notices.is_empty() {
                                                 view.notices.remove(0);
                                             }
@@ -846,7 +854,6 @@ impl Render for Workspace {
                                         .ghost()
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.save_document(true, view.notices[0].action, cx);
-                                            view.notice_suppress = false;
                                             if !view.notices.is_empty() {
                                                 view.notices.remove(0);
                                             }
@@ -862,7 +869,6 @@ impl Render for Workspace {
                                         .ghost()
                                         .on_click(cx.listener(|view, _, _, cx| {
                                             view.submit(json!({"op":"notice_discard"}), view.notices[0].action, cx);
-                                            view.notice_suppress = false;
                                             if !view.notices.is_empty() {
                                                 view.notices.remove(0);
                                             }
@@ -943,32 +949,9 @@ impl Render for Workspace {
                                             .px(px(13.))
                                             .py(px(3.))
                                             .ghost()
-                                            .selected(suppress_checked)
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.notice_suppress = !view.notice_suppress;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        Button::new("dismiss-host-notice")
-                                            .label("知道了")
-                                            .primary()
-                                            .rounded(px(999.))
-                                            .small()
-                                            .px(px(13.))
-                                            .py(px(3.))
                                             .on_click(cx.listener(move |view, _, _, cx| {
-                                                if view.notice_suppress && !key.is_empty() {
-                                                    view.invoke(
-                                                        json!({"op":"notice_suppress","key":key}),
-                                                        cx,
-                                                    );
-                                                }
-                                                view.notice_suppress = false;
-                                                if !view.notices.is_empty() {
-                                                    view.notices.remove(0);
-                                                }
+                                                view.invoke(json!({"op":"notice_suppress","key":key}), cx);
+                                                view.notices.remove(0);
                                                 cx.notify();
                                             })),
                                     )
@@ -977,8 +960,7 @@ impl Render for Workspace {
                             .when(
                                 notice.kind != "unsaved"
                                     && notice.kind != "linked"
-                                    && notice.choices.is_empty()
-                                    && notice.suppress.is_empty(),
+                                    && notice.choices.is_empty(),
                                 |row| {
                                     row.child(
                                         Button::new("dismiss-host-notice")
@@ -989,7 +971,6 @@ impl Render for Workspace {
                                             .px(px(13.))
                                             .py(px(3.))
                                             .on_click(cx.listener(|view, _, _, cx| {
-                                                view.notice_suppress = false;
                                                 if !view.notices.is_empty() {
                                                     view.notices.remove(0);
                                                 }

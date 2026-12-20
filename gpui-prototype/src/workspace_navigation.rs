@@ -8,7 +8,8 @@ impl Workspace {
                 .command(name)
                 .is_some_and(|command| command.can_invoke())
         };
-        div().h_flex().items_center().gap_2().flex_shrink_0()
+        div().h_flex().items_center().gap_2().flex_shrink_0().occlude()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new("open-subtitles")
                     .rounded(gpui_kit::px(999.))
@@ -125,6 +126,7 @@ impl Workspace {
         div()
             .h_flex()
             .h(px(42.))
+            .w_full()
             .flex_shrink_0()
             .gap_2()
             .px_4()
@@ -250,10 +252,12 @@ impl Workspace {
                     }),
             ));
         }
-        div().h_flex().flex_wrap().items_center().gap_2()
-            .px_4().py_1().min_h(px(38.)).bg(p.surface).flex_shrink_0()
-            .child(menus)
-            .child(div().h_flex().items_center().gap_2().ml_auto().flex_shrink_0()
+        let row = div().h_flex().flex_wrap().items_center().gap_2()
+            .w_full().min_w_0().pr_2().py_1().min_h(px(38.))
+            .child(menus.occlude()
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+            .child(div().h_flex().items_center().gap_2().ml_auto().flex_shrink_0().occlude()
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(self.render_workspace_actions(cx))
                 .child(
                     Button::new("command-browser")
@@ -269,7 +273,13 @@ impl Workspace {
                             view.refresh_catalog(cx);
                             cx.notify();
                         })),
-                ))
+                ));
+        gpui_kit::component::TitleBar::new()
+            .h_auto().min_h(px(38.)).bg(p.surface).border_color(p.divider)
+            .on_close_window(cx.listener(|view, _, _, cx| {
+                view.request_document_action(DocumentAction::Quit, cx);
+            }))
+            .child(row)
     }
 
     pub(super) fn render_commands(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -555,11 +565,16 @@ impl Workspace {
             .bg(p.canvas)
             .border_r_1()
             .border_color(p.divider)
+            .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |sidebar| {
+                sidebar.child(div().id("traffic-light-strip").flex_shrink_0()
+                    .child(gpui_kit::component::TitleBar::new()
+                        .pl_0().bg(p.canvas).border_b_0()))
+            })
             .child(
                 div()
                     .relative()
                     .h_flex()
-                    .h(px(64.))
+                    .h(px(if cfg!(target_os = "macos") { 48. } else { 64. }))
                     .px_3()
                     .gap_2()
                     .items_center()
@@ -577,6 +592,7 @@ impl Workspace {
                         Button::new("toggle-sidebar")
                             .rounded(gpui_kit::px(999.))
                             .ml_auto()
+                            .when(compact && cfg!(target_os = "macos"), |button| button.mr_auto())
                             .small()
                             .px(gpui_kit::px(11.))
                             .py(gpui_kit::px(3.))

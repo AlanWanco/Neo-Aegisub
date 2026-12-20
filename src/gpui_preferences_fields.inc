@@ -68,7 +68,6 @@
 {"视频", ("Default height"), "Subtitle/Default Resolution/Height", 0, 2147483647, false},
 {"视频", ("Match video resolution on open"), "Video/PlayRes Mismatch", 0, 2147483647, false},
 {"视频", ("Set layout resolution from video on open"), "Video/No LayoutRes in Script", 0, 2147483647, false},
-{"视频", ("Prompt on layout resolution mismatch"), "Video/LayoutRes Mismatch", 0, 2147483647, false},
 {"视频", ("Warn on untagged video color matrix"), "Video/Untagged Matrix Warning", 0, 2147483647, false},
 {"视频", ("Warn on HDR/WCG video"), "Video/HDR Video Warning", 0, 2147483647, false},
 {"视频", ("Use video's YCbCr Matrix when script has no matrix set"), "Video/No YCbCr Matrix in Script", 0, 2147483647, false},

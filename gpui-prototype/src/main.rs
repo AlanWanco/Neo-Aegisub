@@ -1223,6 +1223,18 @@ fn fitted_picture(
     }
 }
 
+/// Convert the bottom-aligned, full-width picture to fit-relative zoom and viewport pan.
+fn bottom_width_transform(
+    area: gpui_kit::Bounds<gpui_kit::Pixels>,
+    aspect: f32,
+) -> (f32, (f32, f32)) {
+    let fitted = fitted_picture(area, aspect);
+    let zoom = f32::from(area.size.width).max(1.) / f32::from(fitted.size.width);
+    let height = f32::from(area.size.height).max(1.);
+    let offset = (height - f32::from(fitted.size.height) * zoom) / (2. * height);
+    (zoom, (0., offset))
+}
+
 fn transformed_picture(
     area: gpui_kit::Bounds<gpui_kit::Pixels>,
     aspect: f32,
@@ -1565,6 +1577,8 @@ struct Workspace {
     /// Height of the video preview region when stacked above the subtitle card;
     /// `None` uses the default aspect-ratio height.
     video_panel_height: Option<f32>,
+    horizontal_video: bool,
+    manual_video_transform: bool,
     /// Width of the left column; `None` splits the body evenly.
     column_split: Option<f32>,
     /// Width of the editor in the wide audio workspace.
@@ -1662,8 +1676,6 @@ struct Workspace {
     selected_line: i64,
     status: String,
     notices: Vec<Notice>,
-    /// Ticked "do not show again" on the notice card currently on screen.
-    notice_suppress: bool,
     color_dialog: Option<ColorDialog>,
     color_picker: Entity<ColorPickerState>,
     _color_events: Vec<Subscription>,
@@ -1941,6 +1953,8 @@ impl Workspace {
             layout_drag: None,
             audio_panel_height: 80.,
             video_panel_height: None,
+            horizontal_video: false,
+            manual_video_transform: false,
             column_split: None,
             subtitle_split: None,
             style_preview_height: 132.,
@@ -2023,7 +2037,6 @@ impl Workspace {
             selected_line: -1,
             status: "已连接当前 Neo Aegisub 文档".into(),
             notices: Vec::new(),
-            notice_suppress: false,
             color_dialog: None,
             color_picker,
             _color_events: color_events,
@@ -2491,6 +2504,20 @@ mod picture_tests {
         let (x, y, w, h) = measure(fitted_picture(area(0., 0.), 16. / 9.));
         assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
         assert!(w >= 1. && h > 0.);
+    }
+
+    #[test]
+    fn bottom_alignment_survives_resizing_and_crops_only_the_top() {
+        for (width, height) in [(1280., 240.), (1280., 720.), (640., 600.), (960., 320.)] {
+            let mut bounds = area(width, height);
+            bounds.origin = point(px(25.), px(50.));
+            let aspect = 16. / 9.;
+            let (zoom, pan) = super::bottom_width_transform(bounds, aspect);
+            let (x, y, w, h) = measure(transformed_picture(bounds, aspect, zoom, pan));
+            assert!((x - 25.).abs() < 0.01 && (w - width).abs() < 0.01);
+            assert!((y + h - 50. - height).abs() < 0.01);
+            assert!((h - width / aspect).abs() < 0.01);
+        }
     }
 
     #[test]

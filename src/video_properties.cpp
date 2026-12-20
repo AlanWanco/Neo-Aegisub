@@ -35,7 +35,7 @@ namespace ycbcr = agi::ycbcr;
 
 namespace {
 
-// This may look a bit silly with there being five copies of almost the same enum,
+// This may look a bit silly with there being several copies of almost the same enum,
 // (as well as various copies of very similar-looking code below), but the different
 // mismatch cases are intentionally kept separate here so it's easier to reason about them
 // and to adjust individual cases separately.
@@ -73,18 +73,6 @@ enum class MissingYCbCrMatrixAction {
 };
 
 enum class MissingYCbCrMatrixFix {
-	Ignore,
-	Set,
-};
-
-
-enum class LayoutResMismatchPromptCondition {
-	Never,
-	OnARMismatch,
-	Always,
-};
-
-enum class LayoutResMismatchFix {
 	Ignore,
 	Set,
 };
@@ -145,7 +133,7 @@ bool update_ycbcr_matrix(AssFile *file, const AsyncVideoProvider *new_provider) 
 			"\n \n"
 			"Consider tagging your video with a color matrix to ensure that your video displays consistently in all players and that subtitle colors can reliably match video colors."
 			, ycbcr::matrix_to_string(guessCM));
-		gpui::PushNotice(_("Untagged video"), untagged);
+		gpui::PushNotice(_("Untagged video"), untagged, "Video/Untagged Matrix Warning");
 	}
 
 	if (new_provider->IsHDRorWCG() && OPT_GET("Video/HDR Video Warning")->GetBool()) {
@@ -459,74 +447,6 @@ bool update_layout_res(AssFile *file, const AsyncVideoProvider *new_provider) {
 				return true;
 			default:
 				break;
-		}
-	} else if (sx != vx || sy != vy) {
-		// The video's (display) resolution differs from the LayoutRes.
-		//
-		// If the aspect ratio stays the same this is usually not a problem
-		// (after all, the entire point of LayoutRes is that subtitle files will correctly display
-		// on all video resolutions), so we do not show any alert here by default.
-		// However, if the user wants to be prompted in these cases, they can enable this in the settings.
-		//
-		// If the aspect ratio changes, we definitely need user intervention here.
-
-		auto condition = static_cast<LayoutResMismatchPromptCondition>(OPT_GET("Video/LayoutRes Mismatch")->GetInt());
-
-		if (condition == LayoutResMismatchPromptCondition::Never)
-			return false;
-
-		bool ar_changed = check_ar_changed(sx, sy, vx, vy);
-
-		if (!ar_changed && condition == LayoutResMismatchPromptCondition::OnARMismatch)
-			return false;
-
-		auto prompt = !ar_changed ?
-			fmt_tl(
-				"The resolution of the loaded video and the layout resolution specified for the subtitles don't match.\n\n"
-				"Video resolution:    %d \u00D7 %d\n"     // U+00D7 multiplication sign
-				"Subtitle layout resolution:    %d \u00D7 %d\n\n"
-				"Usually, this is not an issue, and you may leave the subtitle file's layout resolution as it is.\n"
-				"If your subtitle file does not contain any significant formatting and you now intend to perform\n"
-				"formatting on the newly loaded video, you may want to set the script's layout resolution\n"
-				"to the video's display resolution."
-			, vx, vy, sx, sy)
-			:
-			// FIXME: offer more options in this case, like cropping or resampling to the new aspect ratio
-			fmt_tl(
-				"The resolution of the loaded video and the layout resolution specified for the subtitles differ in aspect ratios.\n\n"
-				"Video resolution:    %d \u00D7 %d\n"     // U+00D7 multiplication sign
-				"Subtitle layout resolution:    %d \u00D7 %d\n\n"
-				"Change layout resolution of subtitles to match video?"
-			, vx, vy, sx, sy);
-
-		auto apply_choice = [file, vx, vy](int choice) {
-			if (choice < 0) return;
-			OPT_SET("Video/Last LayoutRes Mismatch Choice")->SetInt(choice);
-			if (static_cast<LayoutResMismatchFix>(choice) == LayoutResMismatchFix::Set) {
-				file->SetScriptInfo("LayoutResX", std::to_string(vx));
-				file->SetScriptInfo("LayoutResY", std::to_string(vy));
-				file->Commit(_("change layout resolution"), AssFile::COMMIT_SCRIPTINFO);
-			}
-		};
-		int Choice = prompt_choice_dialog(
-			prompt,
-			_("Layout resolution mismatch"),
-			{fmt_tl("Leave layout resolution as it is (%d \u00D7 %d)", sx, sy), fmt_tl("Set script's layout resolution to the video's (%d \u00D7 %d)", vx, vy)}, // U+00D7 multiplication sign
-			OPT_GET("Video/Last LayoutRes Mismatch Choice")->GetInt(),
-			{},
-			apply_choice
-		);
-
-		if (Choice == -1) {
-			Choice = static_cast<int>(LayoutResMismatchFix::Ignore);
-		} else {
-			OPT_SET("Video/Last LayoutRes Mismatch Choice")->SetInt(Choice);
-		}
-
-		if (static_cast<LayoutResMismatchFix>(Choice) == LayoutResMismatchFix::Set) {
-			file->SetScriptInfo("LayoutResX", std::to_string(vx));
-			file->SetScriptInfo("LayoutResY", std::to_string(vy));
-			return true;
 		}
 	}
 

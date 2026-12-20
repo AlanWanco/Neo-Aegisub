@@ -62,7 +62,6 @@
 #include <deque>
 #include <iomanip>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -581,13 +580,13 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		if (op == "notice_suppress") {
 			// Only the warnings that offer the switch may be silenced here; the
 			// socket is not a licence to write arbitrary preferences.
-			static const std::map<std::string, std::string> suppressible = {
-				{"Video/No LayoutRes in Script", "Video/No LayoutRes in Script"},
-				{"Video/No YCbCr Matrix in Script", "Video/No YCbCr Matrix in Script"},
-			};
 			std::string const& key = object.at("key");
-			if (!suppressible.count(key)) throw std::runtime_error("unsupported notice option: " + key);
-			OPT_SET(key)->SetInt(0);
+			if (key == "Video/Untagged Matrix Warning")
+				OPT_SET(key)->SetBool(false);
+			else if (key == "Video/No LayoutRes in Script" || key == "Video/No YCbCr Matrix in Script")
+				OPT_SET(key)->SetInt(0);
+			else
+				throw std::runtime_error("unsupported notice option: " + key);
 			// Write through now: the switch is a preference, and losing it when
 			// the app is killed before the next options flush would bring the
 			// prompt straight back.

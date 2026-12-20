@@ -58,15 +58,19 @@ pub(super) fn open_workspace(
         Some(panel) => format!("Neo Aegisub · {}", panel.label()).into(),
         None => "Neo Aegisub".into(),
     };
+    let mut options = if detached.is_none() {
+        gpui_kit::component::TitleBar::window_options()
+    } else {
+        WindowOptions::default()
+    };
+    options.window_bounds = Some(window_bounds);
+    options.titlebar.get_or_insert_with(Default::default).title = Some(title);
+    #[cfg(target_os = "linux")]
+    if detached.is_none() {
+        options.window_decorations = Some(gpui_kit::WindowDecorations::Client);
+    }
     cx.open_window(
-        WindowOptions {
-            window_bounds: Some(window_bounds),
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some(title),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        options,
         move |window, cx| {
             if detached.is_some() {
                 if let Some(parent) = MAIN_WINDOW.with(|main| *main.borrow()) {

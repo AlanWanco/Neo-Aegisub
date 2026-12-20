@@ -191,21 +191,13 @@ impl Workspace {
             return;
         };
         let area = *self.video_view.bounds.borrow();
-        let aw = f32::from(area.size.width).max(1.);
-        let ah = f32::from(area.size.height).max(1.);
         let size = image.size(0);
         let iw = size.width.0.max(1) as f32;
         let ih = size.height.0.max(1) as f32;
-        let zoom = self.video_view.zoom;
-        let (pan_x, pan_y) = self.video_view.pan;
-        let vw = aw * zoom;
-        let vh = ah * zoom;
-        let scale = (vw / iw).min(vh / ih);
-        let (dw, dh) = (iw * scale, ih * scale);
-        let left = aw * ((1. - zoom) / 2. + pan_x) + (vw - dw) / 2.;
-        let top = ah * ((1. - zoom) / 2. + pan_y) + (vh - dh) / 2.;
-        let x = ((px - left) / dw * iw).floor();
-        let y = ((py - top) / dh * ih).floor();
+        let (zoom, pan) = self.video_transform();
+        let picture = super::transformed_picture(area, self.snapshot.aspect as f32, zoom, pan);
+        let x = ((px - f32::from(picture.origin.x)) / f32::from(picture.size.width) * iw).floor();
+        let y = ((py - f32::from(picture.origin.y)) / f32::from(picture.size.height) * ih).floor();
         if x < 0. || y < 0. || x >= iw || y >= ih {
             self.status = "指针不在画面上".to_owned();
             cx.notify();

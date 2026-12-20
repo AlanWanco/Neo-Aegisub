@@ -105,7 +105,6 @@ $config = @{
     Subtitle = @{ Provider = 'CSRI/pf-xy-vsfilter_textsub' }
     Video = @{
         'PlayRes Mismatch' = 0
-        'LayoutRes Mismatch' = 0
         'No LayoutRes in Script' = 0
         'No YCbCr Matrix in Script' = 0
         'YCbCr Matrix Mismatch' = 0
