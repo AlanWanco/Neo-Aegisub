@@ -141,6 +141,7 @@ pub fn apply(cx: &mut App) {
     theme.accent_foreground = p.selected_text;
     theme.primary = rgb(if dark { 0x9cafff } else { 0x4c62b5 }).into();
     theme.primary_foreground = rgb(if dark { 0x18213e } else { 0xffffff }).into();
+    theme.danger_foreground = gpui_kit::rgb(0xffffff).into();
     theme.primary_hover = rgb(if dark { 0xb5c3ff } else { 0x3e52a0 }).into();
     theme.primary_active = rgb(if dark { 0x879cf3 } else { 0x354789 }).into();
     theme.button = p.raised;

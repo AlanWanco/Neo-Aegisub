@@ -444,13 +444,6 @@ impl OptimisticDrag {
     }
 }
 
-fn cue_label(line: &crate::Line) -> String {
-    match (line.style.trim(), line.actor.trim()) {
-        (name, "") | ("", name) => name.to_owned(),
-        (style, actor) => format!("{style} / {actor}"),
-    }
-}
-
 // Reserve space only for handles that actually intersect the viewport.
 fn cue_slot(start: f32, end: f32, width: f32) -> Option<(f32, f32, bool)> {
     if end <= 0. || start >= width || end <= start {
@@ -1681,28 +1674,6 @@ impl AudioPanel {
                     menu
                 })
         });
-        controls = controls.child(crate::page::with_tooltip(
-            crate::page::toggle_chip(
-                cx,
-                "audio-subtitle-text",
-                "字幕",
-                state.subtitle_text,
-                false,
-            )
-            .on_click(cx.listener(|view, _, _, cx| {
-                let value = if view.snapshot.audio.subtitle_text {
-                    "0"
-                } else {
-                    "1"
-                };
-                view.invoke(
-                    json!({"op":"preferences", "action":"apply",
-                        "fields":{"Audio/Display/Draw/Subtitle Text":value}}),
-                    cx,
-                );
-            })),
-            "在波形上显示字幕、样式和角色，前后句随范围设置显示",
-        ));
         let bounds = self.bounds.clone();
         let workspace = cx.weak_entity();
         // The rendered waveform image is drawn for a dark display, so keep the
@@ -1740,7 +1711,6 @@ impl AudioPanel {
                 .size_full(),
             );
         let width = f32::from(self.bounds.borrow().size.width).max(1.);
-        let on_track = state.loaded && state.subtitle_text;
         self.sync_overlay(state, line, &snapshot.lines, appearance, cx);
         // The container's measured height is what the host was asked to render
         // for, so slices are matched against it rather than against the height
@@ -2187,31 +2157,6 @@ impl AudioPanel {
             // here costs a whole line of waveform.
             String::new()
         };
-        let palette = crate::workspace_theme::Palette::current(cx);
-        let mut cue = div().h_flex().items_center().gap_2().flex_1().min_w_0();
-        if let Some(line) = line.filter(|_| !on_track) {
-            let label = cue_label(line);
-            if !label.is_empty() {
-                cue = cue.child(
-                    div()
-                        .max_w(relative(0.45))
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(palette.accent)
-                        .child(label),
-                );
-            }
-            cue = cue.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(palette.muted)
-                    .child(line.text.clone()),
-            );
-        }
         let title_row = div()
             .h_flex()
             .items_center()
@@ -2225,7 +2170,17 @@ impl AudioPanel {
                     .font_semibold()
                     .child("音频波形"),
             )
-            .child(cue)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(Theme::global(cx).muted_foreground)
+                    .when(!cfg!(target_os = "macos") || !snapshot.show_toolbar, |label| {
+                        label.children(snapshot.subtitle_filename().map(str::to_owned))
+                    }),
+            )
             .child(
                 div()
                     .flex_shrink_0()

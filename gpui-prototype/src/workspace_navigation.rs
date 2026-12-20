@@ -1,7 +1,23 @@
 use super::*;
 
+struct TitleBarDrag(bool);
+
+impl Render for TitleBarDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+const PANEL_GROUPS: &[(&str, &[Panel])] = &[
+    ("工作区", &[Panel::Subtitles, Panel::Visual, Panel::Translation]),
+    ("字幕工具", &[Panel::Styles, Panel::Styling, Panel::Timing, Panel::Processor,
+        Panel::Resample, Panel::Search, Panel::Spelling, Panel::Paste]),
+    ("项目与设置", &[Panel::Project, Panel::VideoSettings, Panel::Automation, Panel::Attachments,
+        Panel::Files, Panel::Preferences, Panel::Hotkeys, Panel::Commands]),
+];
+
 impl Workspace {
-    fn render_workspace_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_workspace_actions(&self, icons_only: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
         let enabled = |name: &str| {
             self.catalog
@@ -17,7 +33,8 @@ impl Workspace {
                     .px(gpui_kit::px(13.))
                     .py(gpui_kit::px(3.))
                     .icon(IconName::FolderOpen)
-                    .label("打开")
+                    .when(!icons_only, |button| button.label("打开"))
+                    .accessibility_label("打开字幕").tooltip("打开字幕")
                     .ghost()
                     .on_click(cx.listener(|view, _, _, cx| view.pick_file("subtitle", cx))),
             )
@@ -28,7 +45,8 @@ impl Workspace {
                     .px(gpui_kit::px(13.))
                     .py(gpui_kit::px(3.))
                     .icon(IconName::Save)
-                    .label("保存")
+                    .when(!icons_only, |button| button.label("保存"))
+                    .accessibility_label("保存字幕").tooltip("保存字幕")
                     .ghost()
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.invoke(json!({"op":"command", "name":"subtitle/save"}), cx)
@@ -73,7 +91,8 @@ impl Workspace {
                     .px(gpui_kit::px(13.))
                     .py(gpui_kit::px(3.))
                     .icon(IconName::Play)
-                    .label("视频")
+                    .when(!icons_only, |button| button.label("视频"))
+                    .accessibility_label("打开视频").tooltip("打开视频")
                     .ghost()
                     .on_click(cx.listener(|view, _, _, cx| view.pick_file("video", cx))),
             )
@@ -84,7 +103,7 @@ impl Workspace {
                         .ghost()
                         .rounded_full()
                         .icon(Panel::Video.icon())
-                        .label("显示小窗")
+                        .when(!icons_only, |button| button.label("显示小窗"))
                         .tooltip("恢复并置前当前项目的视频窗口")
                         .on_click(cx.listener(|view, _, _, cx| view.show_video_window(cx))),
                 )
@@ -119,15 +138,12 @@ impl Workspace {
 
     pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
-        let filename = std::path::Path::new(&self.snapshot.file)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("未命名字幕");
+        let filename = self.snapshot.subtitle_filename().unwrap_or("未命名字幕");
         div()
             .h_flex()
             .h(px(42.))
-            .w_full()
-            .flex_shrink_0()
+            .when(cfg!(target_os = "macos"), |bar| bar.flex_1().min_w_0())
+            .when(!cfg!(target_os = "macos"), |bar| bar.w_full().flex_shrink_0())
             .gap_2()
             .px_4()
             .items_center()
@@ -170,10 +186,73 @@ impl Workspace {
                             ),
                     ),
             )
-            .when(cfg!(target_os = "macos"), |bar| bar.child(self.render_workspace_actions(cx)))
+            .when(cfg!(target_os = "macos"), |bar| bar.child(self.render_workspace_actions(false, cx)))
     }
 
-    pub(super) fn render_legacy_menus(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn open_navigation_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        if panel == Panel::Subtitles {
+            self.activate_panel(panel, window, cx);
+        } else if let Err(error) = focus_or_open_panel_window(cx, self.bridge.clone(), panel) {
+            eprintln!("Could not open tool window: {error:#}");
+            return;
+        }
+        self.sidebar_selected = panel;
+        cx.notify();
+    }
+
+    pub(super) fn compact_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let landscape = window.viewport_size().width >= window.viewport_size().height;
+        let can_expand = landscape && self.sidebar_collapsed.unwrap_or(window.viewport_size().width < px(1150.));
+        let weak = cx.weak_entity();
+        let refresh = weak.clone();
+        let menu_label = if cfg!(target_os = "macos") { "导航菜单" } else { "主菜单" };
+        div().h_flex().h_full().flex_shrink_0().items_center().occlude()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(Button::new("workspace-menu").ghost().w(px(38.)).h_full()
+                .accessibility_label(menu_label).tooltip(menu_label)
+                .child(Icon::new(IconName::Menu).size(px(15.)))
+                .dropdown_menu(move |mut menu, window, cx| {
+                    if !cfg!(target_os = "macos") {
+                        let sections = weak.upgrade().map(|view| view.read(cx).catalog.main_menus()).unwrap_or_default();
+                        for section in sections {
+                            let target = weak.clone();
+                            menu = menu.submenu(section.label, window, cx, move |menu, window, cx| {
+                                populate_menu(menu, section.items.clone(), target.clone(), window, cx)
+                            });
+                        }
+                        menu = menu.separator();
+                    }
+                    for &(group, panels) in PANEL_GROUPS {
+                        let target = weak.clone();
+                        menu = menu.submenu(group, window, cx, move |mut menu, _, _| {
+                            for &panel in panels {
+                                let target = target.clone();
+                                menu = menu.item(PopupMenuItem::new(panel.label()).on_click(move |_, window, cx| {
+                                    let _ = target.update(cx, |view, cx| view.open_navigation_panel(panel, window, cx));
+                                }));
+                            }
+                            menu
+                        });
+                    }
+                    if can_expand {
+                        let target = weak.clone();
+                        menu = menu.separator().item(PopupMenuItem::new("展开侧栏").on_click(move |_, _, cx| {
+                            let _ = target.update(cx, |view, cx| {
+                                view.sidebar_collapsed = Some(false);
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    menu
+                })
+                .on_open_change(move |open, _, cx| {
+                    if *open && !cfg!(target_os = "macos") {
+                        let _ = refresh.update(cx, |view, cx| view.refresh_catalog(cx));
+                    }
+                }))
+    }
+
+    pub(super) fn render_legacy_menus(&self, window: &mut Window, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
         let active = self.menu_open.or(self.menu_hovered);
         let geometry = self.menu_rows.borrow();
@@ -188,7 +267,10 @@ impl Workspace {
             gpui_kit::base::Transition::new(Duration::from_millis(100)), window, cx);
         let mut index = 0usize;
         let mut menus = div().h_flex().items_center().gap_1().flex_shrink_0();
-        for section in self.catalog.main_menus() {
+        let available = window.viewport_size().width - px(if compact { 0. } else { 164. });
+        let icons_only = available < px(760.);
+        let dropdown = compact || available < px(if self.video_popped { 1300. } else { 1200. });
+        for section in (!dropdown).then(|| self.catalog.main_menus()).unwrap_or_default() {
             let weak = cx.weak_entity();
             let refresh_weak = weak.clone();
             let label = section.label;
@@ -252,13 +334,14 @@ impl Workspace {
                     }),
             ));
         }
-        let row = div().h_flex().flex_wrap().items_center().gap_2()
-            .w_full().min_w_0().pr_2().py_1().min_h(px(38.))
-            .child(menus.occlude()
-                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()))
+        let row = div().h_flex().items_center().gap_2()
+            .w_full().h_full().min_w_0().pr_2()
+            .when(dropdown, |row| row.child(self.compact_menu(window, cx)))
+            .when(!dropdown, |row| row.child(menus.occlude()
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())))
             .child(div().h_flex().items_center().gap_2().ml_auto().flex_shrink_0().occlude()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(self.render_workspace_actions(cx))
+                .child(self.render_workspace_actions(icons_only, cx))
                 .child(
                     Button::new("command-browser")
                         .rounded(gpui_kit::px(999.))
@@ -266,7 +349,8 @@ impl Workspace {
                         .px(gpui_kit::px(13.))
                         .py(gpui_kit::px(3.))
                         .icon(IconName::Search)
-                        .label("搜索命令")
+                        .when(!icons_only, |button| button.label("搜索命令"))
+                        .accessibility_label("搜索命令").tooltip("搜索命令")
                         .ghost()
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.active_panel = Panel::Commands;
@@ -274,12 +358,142 @@ impl Workspace {
                             cx.notify();
                         })),
                 ));
-        gpui_kit::component::TitleBar::new()
-            .h_auto().min_h(px(38.)).bg(p.surface).border_color(p.divider)
-            .on_close_window(cx.listener(|view, _, _, cx| {
-                view.request_document_action(DocumentAction::Quit, cx);
+        let is_linux = cfg!(target_os = "linux");
+        let is_client_decorated = matches!(window.window_decorations(), gpui_kit::Decorations::Client { .. });
+        let drag = window.use_state(cx, |_, _| TitleBarDrag(false));
+        use gpui_kit::component::InteractiveElementExt as _;
+        div()
+            .id("title-bar")
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(42.))
+            .flex_shrink_0()
+            .when(!dropdown, |bar| bar.pl_3())
+            .bg(p.surface)
+            .border_b_1()
+            .border_color(p.divider)
+            .when(is_linux, |bar| bar.on_double_click(|_, window, _| window.zoom_window()))
+            .on_mouse_down_out(window.listener_for(&drag, |state, _, _, _| state.0 = false))
+            .on_mouse_down(gpui_kit::MouseButton::Left, window.listener_for(&drag, |state, _, _, _| state.0 = true))
+            .on_mouse_up(gpui_kit::MouseButton::Left, window.listener_for(&drag, |state, _, _, _| state.0 = false))
+            .on_mouse_move(window.listener_for(&drag, |state, _, window, _| {
+                if state.0 {
+                    state.0 = false;
+                    window.start_window_move();
+                }
             }))
-            .child(row)
+            .child(
+                div()
+                    .id("bar")
+                    .h_flex()
+                    .items_center()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .window_control_area(gpui_kit::WindowControlArea::Drag)
+                    .when(is_linux && is_client_decorated, |bar| {
+                        bar.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .on_mouse_down(gpui_kit::MouseButton::Right, |ev, window, _| {
+                                    window.show_window_menu(ev.position);
+                                }),
+                        )
+                    })
+                    .child(row),
+            )
+            .child(self.render_window_controls(window, cx))
+    }
+
+    fn render_window_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if cfg!(target_os = "macos") {
+            return div().id("window-controls");
+        }
+        #[cfg(target_os = "linux")]
+        if !matches!(window.window_decorations(), gpui_kit::Decorations::Client { .. }) {
+            return div().id("window-controls");
+        }
+        let p = Palette::current(cx);
+        let hover_bg = Theme::global(cx).button_hover;
+        let is_windows = cfg!(target_os = "windows");
+        let is_linux = cfg!(target_os = "linux");
+        let supported = window.window_controls();
+        let control = |id: &'static str, icon: IconName, area: gpui_kit::WindowControlArea, close: bool| {
+            let hover = if close { gpui_kit::rgb(0xe81123).into() } else { hover_bg };
+            let active = if close { gpui_kit::rgb(0xc50f1f).into() } else { p.selected };
+            let hover_fg = if close { gpui_kit::rgb(0xffffff).into() } else { p.text };
+            div()
+                .id(id)
+                .flex()
+                .w(px(46.))
+                .h_full()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .text_color(p.text)
+                .hover(move |style| style.bg(hover).text_color(hover_fg))
+                .active(move |style| style.bg(active).text_color(hover_fg))
+                .when(is_windows, |button| button.window_control_area(area))
+                .child(Icon::new(icon).size(px(14.)))
+        };
+        div()
+            .id("window-controls")
+            .h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .when(supported.minimize, |controls| {
+                let button = control("window-minimize", IconName::WindowMinimize, gpui_kit::WindowControlArea::Min, false);
+                controls.child(button.when(is_linux, |button| {
+                    button
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.minimize_window();
+                        })
+                }))
+            })
+            .when(supported.maximize, |controls| {
+                let icon = if window.is_maximized() {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                };
+                let button = control("window-maximize", icon, gpui_kit::WindowControlArea::Max, false);
+                controls.child(button.when(is_linux, |button| {
+                    button
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.zoom_window();
+                        })
+                }))
+            })
+            .child({
+                let button = control("window-close", IconName::WindowClose, gpui_kit::WindowControlArea::Close, true);
+                button.when(is_linux, |button| {
+                    button
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.request_document_action(DocumentAction::Quit, cx);
+                        }))
+                })
+            })
     }
 
     pub(super) fn render_commands(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -417,23 +631,10 @@ impl Workspace {
 
     pub(super) fn render_menu(&self, window: &mut Window, sidebar_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
-        let compact = self
-            .sidebar_collapsed
-            .unwrap_or(f32::from(window.viewport_size().width) < 1150.);
-        let toggle_label = if compact {
-            "展开侧栏"
-        } else {
-            "折叠侧栏"
-        };
-        let label_opacity = ((sidebar_width - 80.) / 84.).clamp(0., 1.);
         let geometry = self.sidebar_rows.borrow();
         let mut row_index = 0usize;
-        let selected_index = [Panel::Subtitles, Panel::Visual, Panel::Translation,
-            Panel::Styles, Panel::Styling, Panel::Timing, Panel::Processor,
-            Panel::Resample, Panel::Search, Panel::Spelling, Panel::Paste,
-            Panel::Project, Panel::VideoSettings, Panel::Automation, Panel::Attachments,
-            Panel::Files, Panel::Preferences, Panel::Hotkeys, Panel::Commands]
-            .iter().position(|panel| *panel == self.sidebar_selected).unwrap_or(0);
+        let selected_index = PANEL_GROUPS.iter().flat_map(|(_, panels)| panels.iter())
+            .position(|panel| *panel == self.sidebar_selected).unwrap_or(0);
         let indicator_top = geometry.first().zip(geometry.get(selected_index))
             .map(|(first, selected)| selected.origin.y - first.origin.y);
         drop(geometry);
@@ -449,38 +650,7 @@ impl Workspace {
             .px_3()
             .py_4()
             .overflow_y_scrollbar();
-        for (group, panels) in [
-            (
-                "工作区",
-                vec![Panel::Subtitles, Panel::Visual, Panel::Translation],
-            ),
-            (
-                "字幕工具",
-                vec![
-                    Panel::Styles,
-                    Panel::Styling,
-                    Panel::Timing,
-                    Panel::Processor,
-                    Panel::Resample,
-                    Panel::Search,
-                    Panel::Spelling,
-                    Panel::Paste,
-                ],
-            ),
-            (
-                "项目与设置",
-                vec![
-                    Panel::Project,
-                    Panel::VideoSettings,
-                    Panel::Automation,
-                    Panel::Attachments,
-                    Panel::Files,
-                    Panel::Preferences,
-                    Panel::Hotkeys,
-                    Panel::Commands,
-                ],
-            ),
-        ] {
+        for &(group, panels) in PANEL_GROUPS {
             navigation = navigation.child(
                 div()
                     .mt_4()
@@ -490,24 +660,13 @@ impl Workspace {
                     .text_color(p.muted)
                     .h(px(14.))
                     .overflow_hidden()
-                    .opacity(label_opacity)
                     .child(group),
             );
-            for panel in panels {
+            for &panel in panels {
                 let selected = self.sidebar_selected == panel;
-                let content = div()
-                    .relative()
-                    .w_full()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(div().absolute().top_0().bottom_0().w(px(16.))
-                        .left(gpui_kit::relative((1. - label_opacity) * 0.5))
-                        .ml(px(-8. * (1. - label_opacity)))
-                        .h_flex().items_center().justify_center()
-                        .child(Icon::new(panel.icon()).size(px(15.))))
-                    .child(div().absolute().left(px(24.)).top_0().bottom_0().w(px(104.))
-                        .h_flex().items_center().opacity(label_opacity)
-                        .text_size(px(13.)).whitespace_nowrap().child(panel.label()));
+                let content = div().h_flex().w_full().items_center().gap_2()
+                    .child(Icon::new(panel.icon()).size(px(15.)))
+                    .child(div().text_size(px(13.)).whitespace_nowrap().child(panel.label()));
                 let button = Button::new(format!("panel-{}", panel.label()))
                     .rounded(gpui_kit::px(999.))
                     .small()
@@ -523,18 +682,7 @@ impl Workspace {
                     .px_2()
                     .child(content)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        // The workspace window keeps the subtitle editor; every
-                        // tool is its own window, so a tool never replaces the
-                        // editing context the user is working in.
-                        if panel == Panel::Subtitles {
-                            view.activate_panel(panel, window, cx);
-                            view.sidebar_selected = panel;
-                        } else {
-                            match focus_or_open_panel_window(cx, view.bridge.clone(), panel) {
-                                Ok(_) => { view.sidebar_selected = panel; cx.notify(); }
-                                Err(error) => eprintln!("Could not open tool window: {error:#}"),
-                            }
-                        }
+                        view.open_navigation_panel(panel, window, cx);
                     }));
                 let rows = self.sidebar_rows.clone();
                 let index = row_index;
@@ -581,7 +729,7 @@ impl Workspace {
                     .justify_between()
                     .flex_shrink_0()
                     .child(div().absolute().left(px(12.)).w(px(104.))
-                        .overflow_hidden().opacity(label_opacity)
+                        .overflow_hidden()
                         .v_flex().whitespace_nowrap()
                         .child(div().font_semibold().text_size(px(15.)).child("Neo Aegisub"))
                         .child(div().text_size(px(11.)).text_color(p.muted).child("字幕工作台")))
@@ -592,24 +740,19 @@ impl Workspace {
                         Button::new("toggle-sidebar")
                             .rounded(gpui_kit::px(999.))
                             .ml_auto()
-                            .when(compact && cfg!(target_os = "macos"), |button| button.mr_auto())
                             .small()
                             .px(gpui_kit::px(11.))
                             .py(gpui_kit::px(3.))
                             .ghost()
-                            .accessibility_label(toggle_label)
-                            .tooltip(toggle_label)
+                            .accessibility_label("折叠侧栏")
+                            .tooltip("折叠侧栏")
                             .child(
-                                Icon::new(if compact {
-                                    IconName::PanelLeftOpen
-                                } else {
-                                    IconName::PanelLeftClose
-                                })
+                                Icon::new(IconName::PanelLeftClose)
                                 .size(px(16.))
                                 .text_color(p.muted),
                             )
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.sidebar_collapsed = Some(!compact);
+                                view.sidebar_collapsed = Some(true);
                                 cx.notify();
                             })),
                     ),

@@ -1,6 +1,12 @@
 use super::*;
 
 
+impl Snapshot {
+    pub(super) fn subtitle_filename(&self) -> Option<&str> {
+        std::path::Path::new(&self.file).file_name()?.to_str()
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(dark) = self.theme_reveal.advance(self.snapshot.dark, window, cx) {
@@ -21,12 +27,17 @@ impl Render for Workspace {
                 && !self.theme_reveal.is_active(),
             cx,
         );
-        let compact = self.sidebar_collapsed
-            .unwrap_or(f32::from(window.viewport_size().width) < 1150.);
-        let sidebar_width = gpui_kit::base::spring("workspace-sidebar-width",
-            if !compact { 164_f32 } else if cfg!(target_os = "macos") { 80. } else { 60. },
-            gpui_kit::base::Spring::new(Duration::from_millis(280)).with_damping(0.85),
-            window, cx);
+        let size = window.viewport_size();
+        let compact = size.height > size.width
+            || self.sidebar_collapsed.unwrap_or(size.width < px(1150.));
+        let sidebar_width = if compact { 0. } else { 164. };
+        if self.detached.is_none() && std::mem::take(&mut self.title_dirty) {
+            window.set_window_title(if self.snapshot.file.is_empty() {
+                "Neo Aegisub"
+            } else {
+                &self.snapshot.file
+            });
+        }
         let focus_area = self.focus_area(window, cx);
         self.sync_native_video(window, cx);
         let mut template = false;
@@ -480,7 +491,7 @@ impl Render for Workspace {
         } else if self.active_panel == Panel::Video {
             // The popped-out preview owns the whole window: picture, readout and
             // transport, with the same view state the embedded card uses.
-            if std::mem::take(&mut self.video_title_dirty) {
+            if std::mem::take(&mut self.title_dirty) {
                 let mut title = String::from("Neo Aegisub · 视频");
                 for path in [&self.snapshot.file, &self.snapshot.video_path] {
                     if !path.starts_with("?dummy:") {
@@ -626,22 +637,14 @@ impl Render for Workspace {
                         } else {
                             "无视频".into()
                         })
-                        .child(if self.snapshot.file.is_empty() {
-                            "未命名字幕".to_owned()
-                        } else {
-                            std::path::Path::new(&self.snapshot.file)
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or("未命名字幕")
-                                .to_owned()
-                        }),
+                        .child(self.snapshot.subtitle_filename().unwrap_or("未命名字幕").to_owned()),
                 ),
         );
         // A detached window shows one tool and nothing else: no sidebar, no
         // legacy menu bar, no document toolbar.
         let detached = self.detached.is_some();
         let workspace = root
-            .when(!detached, |v| v.child(self.render_menu(window, sidebar_width, cx)))
+            .when(!detached && !compact, |v| v.child(self.render_menu(window, sidebar_width, cx)))
             .child(
                 div()
                     .v_flex()
@@ -652,13 +655,15 @@ impl Render for Workspace {
                     .min_h_0()
                     .when(!detached, |bar| {
                         if cfg!(target_os = "macos") {
-                            bar.when(self.snapshot.show_toolbar, |bar| {
+                            bar.when(self.snapshot.show_toolbar || compact, |bar| {
                                 bar.child(gpui_kit::component::TitleBar::new()
-                                    .pl_0().h(px(42.)).bg(p.surface)
-                                    .child(self.render_toolbar(cx)))
+                                    .when(!compact || window.is_fullscreen(), |bar| bar.pl_0())
+                                    .h(px(42.)).bg(p.surface)
+                                    .when(compact, |bar| bar.child(self.compact_menu(window, cx)))
+                                    .when(self.snapshot.show_toolbar, |bar| bar.child(self.render_toolbar(cx))))
                             })
                         } else {
-                            bar.child(self.render_legacy_menus(window, cx))
+                            bar.child(self.render_legacy_menus(window, compact, cx))
                                 .when(self.snapshot.show_toolbar, |bar| bar.child(self.render_toolbar(cx)))
                         }
                     })

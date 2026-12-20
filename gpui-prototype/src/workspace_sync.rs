@@ -144,11 +144,11 @@ impl Workspace {
         }
         self.last_state_sig = Some(snapshot.state_signature());
         self.autocommit_timing = None;
-        if self.detached == Some(Panel::Video)
-            && (self.snapshot.file != snapshot.file || self.snapshot.video_path != snapshot.video_path)
-        {
-            self.video_title_dirty = true;
-        }
+        self.title_dirty |= match self.detached {
+            None => document_changed,
+            Some(Panel::Video) => document_changed || self.snapshot.video_path != snapshot.video_path,
+            _ => false,
+        };
         let was_audio_playing = self.snapshot.audio.playing;
         let prev_video_time = self.snapshot.video_time;
         self.snapshot = snapshot;
