@@ -33,6 +33,42 @@ PlaybackAudioProvider::PlaybackAudioProvider(AudioProvider const *source, double
 	sample_rate = source->GetSampleRate();
 	num_samples = SourceToPlayback(source->GetNumSamples());
 	decoded_samples = SourceToPlayback(source->GetDecodedSamples());
+	Reset();
+}
+
+void PlaybackAudioProvider::Reset() const {
+	processor.clear();
+	processor.setChannels(1);
+	processor.setSampleRate(static_cast<uint>(sample_rate));
+	processor.setTempo(1.0 / rate);
+	cache.clear();
+	cache_start = 0;
+	source_position = 0;
+	flushed = false;
+}
+
+void PlaybackAudioProvider::ProcessUntil(int64_t end) const {
+	constexpr int64_t block_size = 4096;
+	std::vector<int16_t> input(block_size);
+	std::vector<int16_t> output(block_size);
+
+	while (cache_start + static_cast<int64_t>(cache.size()) < end && !flushed) {
+		if (source_position < source->GetNumSamples()) {
+			const auto count = std::min(block_size, source->GetNumSamples() - source_position);
+			source->GetAudio(input.data(), source_position, count);
+			processor.putSamples(input.data(), static_cast<uint>(count));
+			source_position += count;
+		} else {
+			processor.flush();
+			flushed = true;
+		}
+
+		for (uint available = processor.numSamples(); available > 0; available = processor.numSamples()) {
+			const auto count = std::min<uint>(available, static_cast<uint>(output.size()));
+			const auto received = processor.receiveSamples(output.data(), count);
+			cache.insert(cache.end(), output.begin(), output.begin() + received);
+		}
+	}
 }
 
 int64_t PlaybackAudioProvider::SourceToPlayback(int64_t sample) const {
@@ -49,28 +85,19 @@ void PlaybackAudioProvider::FillBuffer(void *buf, int64_t start, int64_t count) 
 		return;
 	}
 
-	// Use absolute positions so separate backend requests produce exactly the
-	// same samples as one contiguous read. Bound temporary storage for large
-	// audio callbacks, and retain the interpolation neighbour at each edge.
+	std::lock_guard lock(mutex);
+	if (start < cache_start) Reset();
+	ProcessUntil(start + count);
+
 	auto output = static_cast<int16_t *>(buf);
-	constexpr int64_t block_size = 4096;
-	std::vector<int16_t> input;
-	while (count > 0) {
-		int64_t size = std::min(count, block_size);
-		int64_t first = static_cast<int64_t>(std::floor(start * rate));
-		int64_t last = static_cast<int64_t>(std::floor((start + size - 1) * rate)) + 1;
-		input.resize(last - first + 1);
-		source->GetAudio(input.data(), first, input.size());
-		for (int64_t i = 0; i < size; ++i) {
-			double position = (start + i) * rate;
-			int64_t index = static_cast<int64_t>(std::floor(position)) - first;
-			double fraction = position - std::floor(position);
-			double sample = input[index] + fraction * (input[index + 1] - input[index]);
-			output[i] = static_cast<int16_t>(std::lround(sample));
-		}
-		start += size;
-		output += size;
-		count -= size;
+	for (int64_t i = 0; i < count; ++i) {
+		const auto index = start + i - cache_start;
+		output[i] = index >= 0 && index < static_cast<int64_t>(cache.size()) ? cache[index] : 0;
 	}
+
+	const auto history = static_cast<int64_t>(sample_rate) * 2;
+	const auto discard = std::min<int64_t>(start - cache_start - history, cache.size());
+	for (int64_t i = 0; i < discard; ++i) cache.pop_front();
+	if (discard > 0) cache_start += discard;
 }
 }

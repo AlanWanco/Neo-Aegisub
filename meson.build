@@ -145,9 +145,12 @@ endif
 deps += cc.find_library('m', required: false)
 deps += cc.find_library('dl', required: false)
 
-deps += dependency('iconv', fallback: ['iconv', 'libiconv_dep'])
+ deps += dependency('iconv', fallback: ['iconv', 'libiconv_dep'])
 
-libass_dep = dependency('libass', version: '>=0.9.7',
+ soundtouch_dep = dependency('soundtouch', fallback: ['soundtouch', 'soundtouch_dep'])
+ deps += soundtouch_dep
+
+ libass_dep = dependency('libass', version: '>=0.9.7',
                         fallback: ['libass', 'libass_dep'],
                         default_options: [
                             'test=disabled',

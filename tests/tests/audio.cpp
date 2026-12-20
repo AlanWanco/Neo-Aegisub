@@ -94,8 +94,10 @@ TEST(lagi_audio, playback_rate_speed_and_source_positions) {
 		EXPECT_EQ(static_cast<int64_t>(std::ceil(source.GetNumSamples() / rate)), playback.GetNumSamples());
 		std::array<int16_t, 16> samples{};
 		playback.GetAudio(samples.data(), 100, samples.size());
-		for (size_t i = 0; i < samples.size(); ++i)
-			EXPECT_EQ(std::lround((100 + i) * rate), samples[i]);
+		if (rate == 1.0) {
+			for (size_t i = 0; i < samples.size(); ++i)
+				EXPECT_EQ(100 + i, samples[i]);
+		}
 		for (int64_t sample : {0, 1, 17, 48000, 1234567}) {
 			auto roundtrip = playback.PlaybackToSource(playback.SourceToPlayback(sample));
 			EXPECT_NEAR(sample, roundtrip, 2);
@@ -115,6 +117,12 @@ TEST(lagi_audio, playback_rate_chunk_boundaries_are_continuous) {
 			offset += count;
 		}
 		EXPECT_EQ(contiguous, chunked);
+		if (rate != 1.0) {
+			std::vector<int16_t> resampled(contiguous.size());
+			for (size_t i = 0; i < resampled.size(); ++i)
+				resampled[i] = static_cast<int16_t>(std::lround((1300 + i) * rate));
+			EXPECT_NE(contiguous, resampled);
+		}
 	}
 }
 

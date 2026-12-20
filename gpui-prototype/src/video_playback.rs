@@ -278,7 +278,7 @@ impl Workspace {
     /// recentres it. The lower bound leaves room for small sources at 100%.
     pub(super) fn video_zoom_by(&mut self, steps: f32, cx: &mut Context<Self>) {
         let view = &mut self.video_view;
-        view.zoom = (view.zoom * 1.25_f32.powf(steps)).clamp(0.125, 10.);
+        view.zoom = (view.zoom * 1.10_f32.powf(steps)).clamp(0.125, 10.);
         if view.zoom <= 1. {
             view.pan = (0., 0.);
         }
@@ -287,6 +287,22 @@ impl Workspace {
 
     fn video_fit_window(&mut self, cx: &mut Context<Self>) {
         self.video_view.zoom = 1.;
+        self.video_view.pan = (0., 0.);
+        cx.notify();
+    }
+
+    /// Fits the picture width to the playback viewport, allowing vertical cropping.
+    fn video_fit_width(&mut self, cx: &mut Context<Self>) {
+        let Some((source_width, _)) = self.video_view.source_size else {
+            return;
+        };
+        let area = *self.video_view.bounds.borrow();
+        let width = f32::from(area.size.width);
+        let Some(fit_scale) = self.video_fit_scale() else {
+            return;
+        };
+        let width_scale = width / source_width as f32;
+        self.video_view.zoom = (width_scale / fit_scale).max(0.125);
         self.video_view.pan = (0., 0.);
         cx.notify();
     }
@@ -1095,6 +1111,7 @@ impl Workspace {
                         move |mut menu, _, _| {
                             for (label, percent) in [
                                 ("适应窗口", 0.),
+                                ("适应宽度", -1.),
                                 ("50%", 50.),
                                 ("100%", 100.),
                                 ("200%", 200.),
@@ -1104,8 +1121,10 @@ impl Workspace {
                                 menu = menu.item(PopupMenuItem::new(label).on_click(
                                     move |_, _, cx| {
                                         let _ = weak.update(cx, |view, cx| {
-                                            if percent <= 0. {
+                                            if percent == 0. {
                                                 view.video_fit_window(cx);
+                                            } else if percent < 0. {
+                                                view.video_fit_width(cx);
                                             } else {
                                                 view.video_zoom_to_percent(percent, cx);
                                             }

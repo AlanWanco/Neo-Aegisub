@@ -16,14 +16,29 @@
 
 #include <libaegisub/audio/provider.h>
 
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <SoundTouch.h>
+
 namespace agi {
 /// A playback-only view of converted audio. The project keeps the original
 /// provider for waveform rendering, exports, and all subtitle timecodes.
-/// Construct a new view while the player is stopped to change the rate.
+/// SoundTouch changes tempo while preserving the source pitch. Construct a
+/// new view while the player is stopped to change the rate.
 class PlaybackAudioProvider final : public AudioProvider {
 	AudioProvider const *source;
 	double rate;
 
+	mutable std::mutex mutex;
+	mutable soundtouch::SoundTouch processor;
+	mutable std::deque<int16_t> cache;
+	mutable int64_t cache_start = 0;
+	mutable int64_t source_position = 0;
+	mutable bool flushed = false;
+
+	void Reset() const;
+	void ProcessUntil(int64_t end) const;
 	void FillBuffer(void *buf, int64_t start, int64_t count) const override;
 
 public:
