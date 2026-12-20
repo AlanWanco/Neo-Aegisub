@@ -60,8 +60,9 @@
 extern char **environ;
 #elif defined(_WIN32)
 #include <process.h>
-#include <shellapi.h>
 #include <windows.h>
+#include <shellapi.h>
+#include <shobjidl.h>
 // windows.h defines GetMessage as GetMessageW, which hides agi::Exception::GetMessage.
 #undef GetMessage
 #else
