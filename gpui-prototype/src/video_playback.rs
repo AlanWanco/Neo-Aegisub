@@ -741,7 +741,12 @@ impl Workspace {
     /// The preview picture at the display aspect ratio, capped in width. The
     /// frame is a GPU texture painted here; the wheel zooms it and the left or
     /// middle button pans it.
-    fn video_region(&self, window: &Window, fill: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn video_region(
+        &self,
+        window: &Window,
+        fill: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = Palette::current(cx);
         let aspect = if self.snapshot.video && self.snapshot.aspect > 0. {
             self.snapshot.aspect as f32
@@ -775,8 +780,7 @@ impl Workspace {
             })
             .on_scroll_wheel(
                 cx.listener(|view, event: &gpui_kit::ScrollWheelEvent, _, cx| {
-                    if view.active_panel == Panel::Visual
-                        && view.visual.view_tool != ViewTool::Zoom
+                    if view.active_panel == Panel::Visual && view.visual.view_tool != ViewTool::Zoom
                     {
                         return;
                     }
@@ -796,7 +800,10 @@ impl Workspace {
                         match view.visual.view_tool {
                             ViewTool::Edit => return,
                             ViewTool::Zoom => {
-                                view.video_zoom_by(if event.modifiers.shift { -1. } else { 1. }, cx);
+                                view.video_zoom_by(
+                                    if event.modifiers.shift { -1. } else { 1. },
+                                    cx,
+                                );
                                 return;
                             }
                             ViewTool::Pan => {}
@@ -815,8 +822,7 @@ impl Workspace {
             .on_mouse_down(
                 gpui_kit::MouseButton::Middle,
                 cx.listener(|view, event: &gpui_kit::MouseDownEvent, _, _| {
-                    if view.active_panel == Panel::Visual
-                        && view.visual.view_tool != ViewTool::Pan
+                    if view.active_panel == Panel::Visual && view.visual.view_tool != ViewTool::Pan
                     {
                         return;
                     }
@@ -918,8 +924,14 @@ impl Workspace {
                 move |bounds, (), window, _| {
                     let picture = transformed_picture(bounds, aspect, zoom, (pan_x, pan_y));
                     if let Some(video) = video {
-                        let _ =
-                            window.paint_image(bounds, picture, Default::default(), video, 0, false);
+                        let _ = window.paint_image(
+                            bounds,
+                            picture,
+                            Default::default(),
+                            video,
+                            0,
+                            false,
+                        );
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         if let Some((image, texture)) = subtitles {
                             let _ = window.paint_image(
@@ -1062,9 +1074,11 @@ impl Workspace {
             .gap_1()
             .flex_wrap()
             .items_center()
-            .child(
-                crate::video_timeline::rate_button("video-rate-cycle", self.snapshot.playback_rate, cx),
-            )
+            .child(crate::video_timeline::rate_button(
+                "video-rate-cycle",
+                self.snapshot.playback_rate,
+                cx,
+            ))
             .child(
                 Button::new("video-content-out")
                     .rounded(gpui_kit::px(999.))
@@ -1218,9 +1232,11 @@ impl Workspace {
                             .text_size(px(12.))
                             .font_semibold()
                             .when(!popped, |title| {
-                                title.cursor_pointer().on_click(cx.listener(|view, _, _, cx| {
-                                    view.show_video_window(cx);
-                                }))
+                                title
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.show_video_window(cx);
+                                    }))
                             })
                             .child(if popped { "视频" } else { "视频预览" }),
                     )
