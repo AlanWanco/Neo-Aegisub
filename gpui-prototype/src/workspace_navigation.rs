@@ -1,5 +1,7 @@
 use super::*;
 
+const WINDOW_BUTTON_WIDTH: f32 = 46.;
+
 struct TitleBarDrag(bool);
 
 impl Render for TitleBarDrag {
@@ -200,15 +202,14 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn compact_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let landscape = window.viewport_size().width >= window.viewport_size().height;
-        let can_expand = landscape && self.sidebar_collapsed.unwrap_or(window.viewport_size().width < px(1150.));
+    pub(super) fn compact_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
         let refresh = weak.clone();
         let menu_label = if cfg!(target_os = "macos") { "导航菜单" } else { "主菜单" };
         div().h_flex().h_full().flex_shrink_0().items_center().occlude()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(Button::new("workspace-menu").ghost().w(px(38.)).h_full()
+            .px_1()
+            .child(Button::new("workspace-menu").ghost().size(px(32.)).p_0().rounded(px(6.))
                 .accessibility_label(menu_label).tooltip(menu_label)
                 .child(Icon::new(IconName::Menu).size(px(15.)))
                 .dropdown_menu(move |mut menu, window, cx| {
@@ -234,15 +235,6 @@ impl Workspace {
                             menu
                         });
                     }
-                    if can_expand {
-                        let target = weak.clone();
-                        menu = menu.separator().item(PopupMenuItem::new("展开侧栏").on_click(move |_, _, cx| {
-                            let _ = target.update(cx, |view, cx| {
-                                view.sidebar_collapsed = Some(false);
-                                cx.notify();
-                            });
-                        }));
-                    }
                     menu
                 })
                 .on_open_change(move |open, _, cx| {
@@ -252,7 +244,7 @@ impl Workspace {
                 }))
     }
 
-    pub(super) fn render_legacy_menus(&self, window: &mut Window, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_legacy_menus(&self, window: &mut Window, sidebar_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
         let active = self.menu_open.or(self.menu_hovered);
         let geometry = self.menu_rows.borrow();
@@ -267,9 +259,11 @@ impl Workspace {
             gpui_kit::base::Transition::new(Duration::from_millis(100)), window, cx);
         let mut index = 0usize;
         let mut menus = div().h_flex().items_center().gap_1().flex_shrink_0();
-        let available = window.viewport_size().width - px(if compact { 0. } else { 164. });
-        let icons_only = available < px(760.);
-        let dropdown = compact || available < px(if self.video_popped { 1300. } else { 1200. });
+        // Reserve the caption buttons before budgeting for menus and actions.
+        let available = window.viewport_size().width - px(sidebar_width + 3. * WINDOW_BUTTON_WIDTH);
+        let actions = if self.video_popped { 720. } else { 620. };
+        let icons_only = available < px(actions + 48.);
+        let dropdown = sidebar_width == 0. || available < px(actions + 660.);
         for section in (!dropdown).then(|| self.catalog.main_menus()).unwrap_or_default() {
             let weak = cx.weak_entity();
             let refresh_weak = weak.clone();
@@ -304,7 +298,6 @@ impl Workspace {
             }
             menus = menus.child(wrapper.child(
                 Button::new(format!("legacy-menu-{label}"))
-                    .icon(IconName::Menu)
                     .rounded(gpui_kit::px(999.))
                     .small()
                     .px(gpui_kit::px(7.))
@@ -336,7 +329,7 @@ impl Workspace {
         }
         let row = div().h_flex().items_center().gap_2()
             .w_full().h_full().min_w_0().pr_2()
-            .when(dropdown, |row| row.child(self.compact_menu(window, cx)))
+            .when(dropdown, |row| row.child(self.compact_menu(cx)))
             .when(!dropdown, |row| row.child(menus.occlude()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())))
             .child(div().h_flex().items_center().gap_2().ml_auto().flex_shrink_0().occlude()
@@ -430,7 +423,7 @@ impl Workspace {
             div()
                 .id(id)
                 .flex()
-                .w(px(46.))
+                .w(px(WINDOW_BUTTON_WIDTH))
                 .h_full()
                 .flex_shrink_0()
                 .items_center()
@@ -631,6 +624,8 @@ impl Workspace {
 
     pub(super) fn render_menu(&self, window: &mut Window, sidebar_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
+        let collapsed = sidebar_width <= 80.;
+        let toggle_label = if collapsed { "展开侧栏" } else { "折叠侧栏" };
         let geometry = self.sidebar_rows.borrow();
         let mut row_index = 0usize;
         let selected_index = PANEL_GROUPS.iter().flat_map(|(_, panels)| panels.iter())
@@ -651,7 +646,7 @@ impl Workspace {
             .py_4()
             .overflow_y_scrollbar();
         for &(group, panels) in PANEL_GROUPS {
-            navigation = navigation.child(
+            navigation = navigation.when(!collapsed, |nav| nav.child(
                 div()
                     .mt_4()
                     .mb_2()
@@ -661,12 +656,13 @@ impl Workspace {
                     .h(px(14.))
                     .overflow_hidden()
                     .child(group),
-            );
+            ));
             for &panel in panels {
                 let selected = self.sidebar_selected == panel;
                 let content = div().h_flex().w_full().items_center().gap_2()
                     .child(Icon::new(panel.icon()).size(px(15.)))
-                    .child(div().text_size(px(13.)).whitespace_nowrap().child(panel.label()));
+                    .when(collapsed, |row| row.justify_center())
+                    .when(!collapsed, |row| row.child(div().text_size(px(13.)).whitespace_nowrap().child(panel.label())));
                 let button = Button::new(format!("panel-{}", panel.label()))
                     .rounded(gpui_kit::px(999.))
                     .small()
@@ -728,11 +724,11 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
-                    .child(div().absolute().left(px(12.)).w(px(104.))
+                    .when(!collapsed, |header| header.child(div().absolute().left(px(12.)).w(px(104.))
                         .overflow_hidden()
                         .v_flex().whitespace_nowrap()
                         .child(div().font_semibold().text_size(px(15.)).child("Neo Aegisub"))
-                        .child(div().text_size(px(11.)).text_color(p.muted).child("字幕工作台")))
+                        .child(div().text_size(px(11.)).text_color(p.muted).child("字幕工作台"))))
                     .child(
                         // Button::icon() renders nothing inside this header row,
                         // so the icon goes in as an explicit child like the nav
@@ -741,18 +737,18 @@ impl Workspace {
                             .rounded(gpui_kit::px(999.))
                             .ml_auto()
                             .small()
-                            .px(gpui_kit::px(11.))
-                            .py(gpui_kit::px(3.))
+                            .size(px(32.)).p_0()
+                            .when(collapsed, |button| button.mr_auto())
                             .ghost()
-                            .accessibility_label("折叠侧栏")
-                            .tooltip("折叠侧栏")
+                            .accessibility_label(toggle_label)
+                            .tooltip(toggle_label)
                             .child(
-                                Icon::new(IconName::PanelLeftClose)
+                                Icon::new(if collapsed { IconName::PanelLeftOpen } else { IconName::PanelLeftClose })
                                 .size(px(16.))
                                 .text_color(p.muted),
                             )
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.sidebar_collapsed = Some(true);
+                                view.sidebar_collapsed = Some(!collapsed);
                                 cx.notify();
                             })),
                     ),

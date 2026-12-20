@@ -28,9 +28,14 @@ impl Render for Workspace {
             cx,
         );
         let size = window.viewport_size();
-        let compact = size.height > size.width
-            || self.sidebar_collapsed.unwrap_or(size.width < px(1150.));
-        let sidebar_width = if compact { 0. } else { 164. };
+        let portrait = size.height > size.width;
+        let sidebar_width = if portrait {
+            0.
+        } else if self.sidebar_collapsed.unwrap_or(size.width < px(1150.)) {
+            if cfg!(target_os = "macos") { 80. } else { 60. }
+        } else {
+            164.
+        };
         if self.detached.is_none() && std::mem::take(&mut self.title_dirty) {
             window.set_window_title(if self.snapshot.file.is_empty() {
                 "Neo Aegisub"
@@ -637,7 +642,7 @@ impl Render for Workspace {
         // legacy menu bar, no document toolbar.
         let detached = self.detached.is_some();
         let workspace = root
-            .when(!detached && !compact, |v| v.child(self.render_menu(window, sidebar_width, cx)))
+            .when(!detached && !portrait, |v| v.child(self.render_menu(window, sidebar_width, cx)))
             .child(
                 div()
                     .v_flex()
@@ -648,15 +653,15 @@ impl Render for Workspace {
                     .min_h_0()
                     .when(!detached, |bar| {
                         if cfg!(target_os = "macos") {
-                            bar.when(self.snapshot.show_toolbar || compact, |bar| {
+                            bar.when(self.snapshot.show_toolbar || portrait, |bar| {
                                 bar.child(gpui_kit::component::TitleBar::new()
-                                    .when(!compact || window.is_fullscreen(), |bar| bar.pl_0())
+                                    .when(!portrait || window.is_fullscreen(), |bar| bar.pl_0())
                                     .h(px(42.)).bg(p.surface)
-                                    .when(compact, |bar| bar.child(self.compact_menu(window, cx)))
+                                    .when(portrait, |bar| bar.child(self.compact_menu(cx)))
                                     .when(self.snapshot.show_toolbar, |bar| bar.child(self.render_toolbar(cx))))
                             })
                         } else {
-                            bar.child(self.render_legacy_menus(window, compact, cx))
+                            bar.child(self.render_legacy_menus(window, sidebar_width, cx))
                                 .when(self.snapshot.show_toolbar, |bar| bar.child(self.render_toolbar(cx)))
                         }
                     })
