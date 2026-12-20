@@ -624,6 +624,7 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		    << ",\"playing\":" << (context->videoController->IsPlaying() ? "true" : "false")
 		    << ",\"frame\":" << context->videoController->GetFrameN()
 		    << ",\"video_time\":" << (provider ? context->videoController->TimeAtFrame(context->videoController->GetFrameN()) : 0)
+		    << ",\"playback_rate\":" << context->videoController->GetPlaybackRate()
 		    << ",\"audio_playing\":" << (context->audioController->IsPlaying() ? "true" : "false")
 		    << ",\"audio_position\":" << context->audioController->GetPlaybackPosition()
 		    << ",\"audio_epoch\":" << audio.Epoch()

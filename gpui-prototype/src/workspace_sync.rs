@@ -322,6 +322,8 @@ impl Workspace {
         }
         let frame = self.snapshot.frame;
         let prev_video_time = self.snapshot.video_time;
+        let prev_rate = self.snapshot.playback_rate;
+        let prev_audio_rate = self.snapshot.audio.rate;
         let playing = self.snapshot.playing;
         let audio_playing = self.snapshot.audio.playing;
         let prev_audio_position = self.snapshot.audio.position;
@@ -329,6 +331,10 @@ impl Workspace {
         let audio_end = self.snapshot.audio.end;
         self.snapshot.frame = playback.frame;
         self.snapshot.video_time = playback.video_time;
+        if playback.playback_rate > 0. {
+            self.snapshot.playback_rate = playback.playback_rate;
+            self.snapshot.audio.rate = playback.playback_rate;
+        }
         self.snapshot.playing = playback.playing;
         self.snapshot.audio.playing = playback.audio_playing;
         self.snapshot.audio.position = playback.audio_position;
@@ -391,6 +397,8 @@ impl Workspace {
         };
         // Repaint only when a visible playback value changes.
         if self.snapshot.frame != frame
+            || self.snapshot.playback_rate != prev_rate
+            || self.snapshot.audio.rate != prev_audio_rate
             || self.snapshot.playing != playing
             || self.snapshot.audio.playing != audio_playing
             || self.snapshot.audio.start != audio_start

@@ -475,6 +475,8 @@ struct PlaybackSnapshot {
     #[serde(default)]
     video_time: i64,
     #[serde(default)]
+    playback_rate: f64,
+    #[serde(default)]
     audio_playing: bool,
     #[serde(default)]
     audio_position: i64,

@@ -16,9 +16,17 @@ on:
         description: Run the Windows GPUI desktop smoke test
         type: boolean
         default: false
+      build_installer:
+        description: Build the Windows Inno Setup installer on non-release runs
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   build:
@@ -30,6 +38,7 @@ jobs:
       AEGISUB_BUILD_BRANCH: ${{ github.head_ref || github.ref_name }}
       # Same condition as windows-sign-executable
       AEGISUB_SIGN_WINDOWS: ${{ matrix.config.os == 'windows-latest' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/ci/windows-signing') }}
+      AEGISUB_BUILD_WIN_INSTALLER: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/ci/windows-signing' || inputs.build_installer }}
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_C_CUSTOM_CACHE_BUSTER: ${{ matrix.config['sccache-key'] }}
 
@@ -180,12 +189,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          choco install ninja innosetup
+          if ($env:AEGISUB_BUILD_WIN_INSTALLER -eq 'true') {
+            choco install ninja innosetup
+          } else {
+            choco install ninja
+          }
 
           # msgfmt, to compile the translations
           gh release download --repo mlocati/gettext-iconv-windows --pattern 'gettext*-static-64.zip' --output gettext.zip
           Expand-Archive gettext.zip -DestinationPath gettext
           "$PWD\gettext\bin" >> $env:GITHUB_PATH
+
+      - name: Cache Meson subproject downloads
+        uses: actions/cache@v4
+        with:
+          path: subprojects/packagecache
+          key: meson-wraps-${{ hashFiles('subprojects/*.wrap') }}
+          restore-keys: |
+            meson-wraps-
+
+      - name: Cache Windows installer dependencies
+        if: matrix.config.windows
+        uses: actions/cache@v4
+        with:
+          path: build/installer-deps
+          key: win-installer-deps-${{ matrix.config.package_arch }}-${{ hashFiles('tools/win-installer-setup.ps1') }}
 
       - name: Prepare Windows installer dependencies
         if: matrix.config.windows
@@ -218,6 +246,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.95.0'
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-prototype -> target
+          key: ${{ matrix.config['sccache-key'] }}
 
       - name: Select GPUI executable
         shell: bash
@@ -279,13 +313,8 @@ jobs:
           ${{ matrix.config.devenv }}
           meson test -C build --verbose --suite Aegisub
 
-      # Windows artifacts
-      - name: Generate Windows installer
-        if: matrix.config.windows
-        run: |
-          ${{ matrix.config.devenv }}
-          meson compile win-installer -C build
-
+      # Windows artifacts: build and upload portable.zip first so daily builds
+      # are available immediately and never blocked by optional installer/UI checks.
       - name: Generate Windows portable installer
         if: matrix.config.windows
         run: |
@@ -297,6 +326,28 @@ jobs:
         shell: pwsh
         run: |
           python tools/verify-gpui-package.py build/aegisub-portable --arch "${{ matrix.config.package_arch == 'arm64' && 'arm64' || 'x86_64' }}" --portable-zip (Get-Item 'build/Neo-Aegisub-*-portable.zip').FullName
+
+      - name: Upload artifacts - portable.zip
+        uses: actions/upload-artifact@v7
+        if: matrix.config.windows && env.AEGISUB_SIGN_WINDOWS != 'true'
+        with:
+          name: ${{ matrix.config.name }} - portable
+          path: build/Neo-Aegisub-*-portable.zip
+          if-no-files-found: error
+
+      - name: Generate Windows installer
+        if: matrix.config.windows && env.AEGISUB_BUILD_WIN_INSTALLER == 'true'
+        run: |
+          ${{ matrix.config.devenv }}
+          meson compile win-installer -C build
+
+      - name: Upload artifacts - win_installer
+        uses: actions/upload-artifact@v7
+        if: matrix.config.windows && env.AEGISUB_BUILD_WIN_INSTALLER == 'true' && env.AEGISUB_SIGN_WINDOWS != 'true'
+        with:
+          name: ${{ matrix.config.name }} - installer
+          path: build/Neo-Aegisub-*.exe
+          if-no-files-found: error
 
       - name: Exercise Windows GPUI desktop
         if: matrix.config.os == 'windows-latest' && inputs.run_desktop_test
@@ -313,22 +364,6 @@ jobs:
             build/gpui-desktop-check/*.png
             build/gpui-desktop-check/result.json
           if-no-files-found: warn
-
-      - name: Upload artifacts - win_installer
-        uses: actions/upload-artifact@v7
-        if: matrix.config.windows && env.AEGISUB_SIGN_WINDOWS != 'true'
-        with:
-          name: ${{ matrix.config.name }} - installer
-          path: build/Neo-Aegisub-*.exe
-          if-no-files-found: error
-
-      - name: Upload artifacts - portable.zip
-        uses: actions/upload-artifact@v7
-        if: matrix.config.windows && env.AEGISUB_SIGN_WINDOWS != 'true'
-        with:
-          name: ${{ matrix.config.name }} - portable
-          path: build/Neo-Aegisub-*-portable.zip
-          if-no-files-found: error
 
       # Release builds are signed and packaged by the windows-* jobs below
       - name: Upload Windows executable for signing
