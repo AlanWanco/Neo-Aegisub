@@ -72,6 +72,8 @@ mod visual_panel;
 mod workspace_theme;
 mod theme_reveal;
 mod tool_window;
+#[cfg(target_os = "windows")]
+mod windows_taskbar;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use image::Frame as VideoImageFrame;
@@ -2358,6 +2360,14 @@ fn run(endpoint: String, token: String, host: HostExecutable) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_taskbar::set_process_identity()?;
+        if windows_taskbar::launch_host_if_needed()? {
+            return Ok(());
+        }
+    }
+
     let mut endpoint = None;
     let mut token = None;
     let mut host = None;

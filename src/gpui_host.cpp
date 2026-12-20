@@ -81,6 +81,16 @@ Automation4::AutoloadScriptManager *global_scripts = nullptr;
 namespace {
 using namespace std::chrono_literals;
 
+#if defined(_WIN32)
+constexpr wchar_t kAegisubAppUserModelId[] = L"Aegisub.NeoAegisub";
+
+void SetAegisubAppUserModelId() {
+	// Keep the host and the GPUI child in one taskbar group. The installer
+	// shortcut uses the same ID, so a pinned shortcut launches into that group.
+	SetCurrentProcessExplicitAppUserModelID(kAegisubAppUserModelId);
+}
+#endif
+
 void StartupLog(std::string const& message) {
 	LOG_I("startup") << message;
 }
@@ -420,6 +430,9 @@ int HostMain(std::string const& argv0, std::vector<std::string> const& files) {
 }
 
 int main(int argc, char **argv) {
+#if defined(_WIN32)
+	SetAegisubAppUserModelId();
+#endif
 	std::vector<std::string> files;
 	for (int i = 1; i < argc; ++i)
 		files.emplace_back(argv[i]);

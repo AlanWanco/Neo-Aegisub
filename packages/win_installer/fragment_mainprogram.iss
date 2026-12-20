@@ -30,7 +30,7 @@ DestDir: {app}; Source: "{#DEPS_DIR}\libmpv\{#ARCH}\libmpv-2.dll"; Flags: ignore
 DestDir: {app}\licenses\libmpv; Source: "{#DEPS_DIR}\libmpv\{#ARCH}\*"; Excludes: "libmpv-2.dll"; Flags: ignoreversion; Components: main
 
 [Icons]
-Name: {commonprograms}\Neo Aegisub; Filename: {app}\aegisub.exe; WorkingDir: {app}; IconIndex: 0; Tasks: startmenuicon; Comment: Create and edit subtitle files
+Name: {commonprograms}\Neo Aegisub; Filename: {app}\aegisub.exe; WorkingDir: {app}; IconIndex: 0; Tasks: startmenuicon; AppUserModelID: Aegisub.NeoAegisub; Comment: Create and edit subtitle files
 
 [Registry]
 ; Register in App Paths so the user can conveniently enter 'aegisub' in their Run box
