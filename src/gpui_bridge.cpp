@@ -689,7 +689,9 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		    << ",\"video_shift_scroll\":" << OPT_GET("Video/Shift Scroll Action")->GetInt()
 		    << ",\"video_overscan\":" << (OPT_GET("Video/Overscan Mask")->GetBool() ? "true" : "false")
 		    << ",\"visual_autohide\":" << (OPT_GET("Tool/Visual/Autohide")->GetBool() ? "true" : "false")
-		    << ",\"video_show_keyframes\":" << (OPT_GET("Video/Slider/Show Keyframes")->GetBool() ? "true" : "false");
+		    << ",\"video_show_keyframes\":" << (OPT_GET("Video/Slider/Show Keyframes")->GetBool() ? "true" : "false")
+		    << ",\"video_audio_sync\":" << (OPT_GET("Video/Audio Sync")->GetBool() ? "true" : "false")
+		    << ",\"video_follow_playback\":" << (OPT_GET("Video/Follow Playback")->GetBool() ? "true" : "false");
 		out << ",\"video_keyframes\":[";
 		if (current_provider && OPT_GET("Video/Slider/Show Keyframes")->GetBool()) {
 			bool first = true;

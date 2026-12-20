@@ -1091,6 +1091,10 @@ impl Workspace {
                             .tooltip("音画同步：视频播放带动波形滚动，音频播放同步视频画面")
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.video_audio_sync = !view.video_audio_sync;
+                                view.preferences_request(
+                                    json!({"action":"apply", "fields":{"Video/Audio Sync": if view.video_audio_sync { "1" } else { "0" }}}),
+                                    cx,
+                                );
                                 if view.video_audio_sync {
                                     let focus = match view.key_focus {
                                         KeyFocus::Audio => MediaFocus::Audio,
@@ -1135,12 +1139,11 @@ impl Workspace {
                             .accessibility_label("跟随播放")
                             .tooltip(follow_tooltip)
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.subtitle_follow_playback = !view.subtitle_follow_playback;
-                                view.last_followed_line_id = None;
-                                if view.subtitle_follow_playback {
-                                    view.follow_subtitle_playback(true, cx);
-                                }
-                                cx.notify();
+                                let value = if view.subtitle_follow_playback { "0" } else { "1" };
+                                view.preferences_request(
+                                    json!({"action":"apply", "fields":{"Video/Follow Playback":value}}),
+                                    cx,
+                                );
                             })),
                     )
                     .child(

@@ -637,6 +637,8 @@
 		"Open Audio" : true,
 		"Seek On Double Click" : true,
 		"Loop Playback" : false,
+		"Audio Sync" : false,
+		"Follow Playback" : false,
 		"Overscan Mask" : false,
 		"Provider" : "ffmpegsource",
 		"Slider" : {

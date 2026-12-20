@@ -827,6 +827,10 @@ struct Snapshot {
     #[serde(default)]
     video_show_keyframes: bool,
     #[serde(default)]
+    video_audio_sync: bool,
+    #[serde(default)]
+    video_follow_playback: bool,
+    #[serde(default)]
     video_time: i64,
     #[serde(default)]
     video_duration: i64,
@@ -1892,6 +1896,8 @@ impl Workspace {
                 frame_count: 0,
                 video_keyframes: Arc::default(),
                 video_show_keyframes: false,
+                video_audio_sync: false,
+                video_follow_playback: false,
                 video_time: 0,
                 video_duration: 0,
                 playback_rate: 1.,

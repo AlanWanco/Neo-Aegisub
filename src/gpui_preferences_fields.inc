@@ -53,6 +53,8 @@
 {"视频", ("Only show visual tools when mouse is over video"), "Tool/Visual/Autohide", 0, 2147483647, false},
 {"视频", ("Seek video to line start on selection change"), "Video/Subtitle Sync", 0, 2147483647, false},
 {"视频", "双击字幕行跳转视频", "Video/Seek On Double Click", 0, 1, false},
+{"视频", "音画同步", "Video/Audio Sync", 0, 1, false},
+{"视频", "跟随播放", "Video/Follow Playback", 0, 1, false},
 {"视频", "播放结束后自动重头播放", "Video/Loop Playback", 0, 1, false},
 {"视频", ("Automatically open audio when opening video"), "Video/Open Audio", 0, 2147483647, false},
 {"视频", ("Scrolling on the video display"), "Video/Scroll Action", 0, 2147483647, false},

@@ -306,9 +306,6 @@ impl Workspace {
         self.video_zoom_to_percent(100., cx);
     }
 
-    fn video_reset_view(&mut self, cx: &mut Context<Self>) {
-        self.video_fit_window(cx);
-    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn sync_native_video(&mut self, window: &Window, cx: &mut Context<Self>) {
         let was_visible = self.native_visible;
@@ -1085,18 +1082,6 @@ impl Workspace {
                     .on_click(cx.listener(|view, _, _, cx| view.video_zoom_by(1., cx))),
             )
             .child(
-                Button::new("video-zoom-reset")
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(13.))
-                    .py(gpui_kit::px(3.))
-                    .child(Icon::new(IconName::RotateCw).size(px(15.)))
-                    .accessibility_label("复位画面")
-                    .tooltip("复位缩放和平移")
-                    .ghost()
-                    .on_click(cx.listener(|view, _, _, cx| view.video_reset_view(cx))),
-            )
-            .child(
                 Button::new("video-fit-menu")
                     .rounded(gpui_kit::px(999.))
                     .small()
@@ -1131,29 +1116,6 @@ impl Workspace {
                             menu
                         }
                     }),
-            )
-            .child(
-                Button::new("video-fit-window")
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(10.))
-                    .py(gpui_kit::px(3.))
-                    .child(Icon::new(IconName::Fullscreen).size(px(15.)))
-                    .accessibility_label("适应窗口")
-                    .tooltip("适应窗口：让整幅画面适应预览区")
-                    .ghost()
-                    .on_click(cx.listener(|view, _, _, cx| view.video_fit_window(cx))),
-            )
-            .child(
-                Button::new("video-actual-size")
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(10.))
-                    .py(gpui_kit::px(3.))
-                    .label("100%")
-                    .tooltip("按视频原始像素显示")
-                    .ghost()
-                    .on_click(cx.listener(|view, _, _, cx| view.video_zoom_actual(cx))),
             )
             .child(div().w(px(1.)).h(px(16.)).mx_1().bg(p.divider))
             .child(

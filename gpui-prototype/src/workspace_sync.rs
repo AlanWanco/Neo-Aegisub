@@ -9,6 +9,8 @@ impl Workspace {
             self.subtitle_widths_loaded = true;
         }
         let was_playing = self.snapshot.playing || self.snapshot.audio.playing;
+        self.video_audio_sync = snapshot.video_audio_sync;
+        self.subtitle_follow_playback = snapshot.video_follow_playback;
         // A tool's command reply can drain the same host queue as the main poll.
         let notices = std::mem::take(&mut snapshot.notices);
         let mut forwarded = std::mem::take(&mut snapshot.commands);
