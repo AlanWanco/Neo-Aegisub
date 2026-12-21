@@ -950,6 +950,8 @@ impl Workspace {
             );
         }
         let video = self.video_view.image.clone();
+        let guides = (self.snapshot.video && self.snapshot.video_overscan)
+            .then(|| p.muted.opacity(0.55));
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let subtitles = if self.native_visible {
             None
@@ -994,27 +996,21 @@ impl Workspace {
                             );
                         }
                     }
+                    if let Some(color) = guides {
+                        // Action and title safe margins follow the picture, including zoom and pan.
+                        for inset in [0.05_f32, 0.10] {
+                            let margin = gpui_kit::point(picture.size.width * inset, picture.size.height * inset);
+                            let rect = gpui_kit::Bounds::from_corners(
+                                picture.origin + margin, picture.bottom_right() - margin,
+                            );
+                            window.paint_quad(gpui_kit::outline(rect, color, gpui_kit::BorderStyle::Solid));
+                        }
+                    }
                 },
             )
             .absolute()
             .size_full(),
         );
-        if self.snapshot.video && self.snapshot.video_overscan {
-            // Broadcast safe areas, as the wx display drew them: the outer box
-            // is action-safe (90%), the inner one title-safe (80%).
-            for inset in [0.05_f32, 0.10] {
-                area = area.child(
-                    div()
-                        .absolute()
-                        .left(gpui_kit::relative(inset))
-                        .top(gpui_kit::relative(inset))
-                        .w(gpui_kit::relative(1. - inset * 2.))
-                        .h(gpui_kit::relative(1. - inset * 2.))
-                        .border_1()
-                        .border_color(p.muted.opacity(0.55)),
-                );
-            }
-        }
         if self.snapshot.video && self.active_panel == Panel::Visual {
             area = area.child(self.visual.overlay(
                 aspect,
