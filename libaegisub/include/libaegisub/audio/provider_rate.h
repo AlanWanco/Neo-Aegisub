@@ -37,7 +37,7 @@ class PlaybackAudioProvider final : public AudioProvider {
 	mutable int64_t source_position = 0;
 	mutable bool flushed = false;
 
-	void Reset() const;
+	void Reset(int64_t start) const;
 	void ProcessUntil(int64_t end) const;
 	void FillBuffer(void *buf, int64_t start, int64_t count) const override;
 

@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <vector>
 
 namespace agi {
 PlaybackAudioProvider::PlaybackAudioProvider(AudioProvider const *source, double rate)
@@ -33,41 +32,37 @@ PlaybackAudioProvider::PlaybackAudioProvider(AudioProvider const *source, double
 	sample_rate = source->GetSampleRate();
 	num_samples = SourceToPlayback(source->GetNumSamples());
 	decoded_samples = SourceToPlayback(source->GetDecodedSamples());
-	Reset();
-}
-
-void PlaybackAudioProvider::Reset() const {
-	processor.clear();
 	processor.setChannels(1);
 	processor.setSampleRate(static_cast<uint>(sample_rate));
-	processor.setTempo(1.0 / rate);
+	processor.setTempo(rate);
+}
+
+void PlaybackAudioProvider::Reset(int64_t start) const {
+	processor.clear();
 	cache.clear();
-	cache_start = 0;
-	source_position = 0;
+	// Prime the overlap window locally, even when starting near EOF.
+	cache_start = std::max<int64_t>(0, start - sample_rate / 4);
+	source_position = PlaybackToSource(cache_start);
 	flushed = false;
 }
 
 void PlaybackAudioProvider::ProcessUntil(int64_t end) const {
 	constexpr int64_t block_size = 4096;
-	std::vector<int16_t> input(block_size);
-	std::vector<int16_t> output(block_size);
+	int16_t block[block_size];
 
 	while (cache_start + static_cast<int64_t>(cache.size()) < end && !flushed) {
 		if (source_position < source->GetNumSamples()) {
 			const auto count = std::min(block_size, source->GetNumSamples() - source_position);
-			source->GetAudio(input.data(), source_position, count);
-			processor.putSamples(input.data(), static_cast<uint>(count));
+			source->GetAudio(block, source_position, count);
+			processor.putSamples(block, static_cast<uint>(count));
 			source_position += count;
 		} else {
 			processor.flush();
 			flushed = true;
 		}
 
-		for (uint available = processor.numSamples(); available > 0; available = processor.numSamples()) {
-			const auto count = std::min<uint>(available, static_cast<uint>(output.size()));
-			const auto received = processor.receiveSamples(output.data(), count);
-			cache.insert(cache.end(), output.begin(), output.begin() + received);
-		}
+		while (auto received = processor.receiveSamples(block, block_size))
+			cache.insert(cache.end(), block, block + received);
 	}
 }
 
@@ -86,18 +81,21 @@ void PlaybackAudioProvider::FillBuffer(void *buf, int64_t start, int64_t count) 
 	}
 
 	std::lock_guard lock(mutex);
-	if (start < cache_start) Reset();
+	if (start < cache_start || start > cache_start + static_cast<int64_t>(cache.size()))
+		Reset(start);
 	ProcessUntil(start + count);
 
 	auto output = static_cast<int16_t *>(buf);
-	for (int64_t i = 0; i < count; ++i) {
-		const auto index = start + i - cache_start;
-		output[i] = index >= 0 && index < static_cast<int64_t>(cache.size()) ? cache[index] : 0;
-	}
+	const auto offset = std::min<int64_t>(start - cache_start, cache.size());
+	const auto available = std::min<int64_t>(count, cache.size() - offset);
+	std::copy_n(cache.begin() + offset, available, output);
+	std::fill(output + available, output + count, 0);
 
 	const auto history = static_cast<int64_t>(sample_rate) * 2;
-	const auto discard = std::min<int64_t>(start - cache_start - history, cache.size());
-	for (int64_t i = 0; i < discard; ++i) cache.pop_front();
-	if (discard > 0) cache_start += discard;
+	const auto discard = offset + available - history;
+	if (discard > 0) {
+		cache.erase(cache.begin(), cache.begin() + discard);
+		cache_start += discard;
+	}
 }
 }

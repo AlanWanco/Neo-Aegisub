@@ -92,15 +92,59 @@ TEST(lagi_audio, playback_rate_speed_and_source_positions) {
 	for (double rate : {0.5, 0.75, 1.25, 1.5, 2.0}) {
 		agi::PlaybackAudioProvider playback(&source, rate);
 		EXPECT_EQ(static_cast<int64_t>(std::ceil(source.GetNumSamples() / rate)), playback.GetNumSamples());
-		std::array<int16_t, 16> samples{};
-		playback.GetAudio(samples.data(), 100, samples.size());
-		if (rate == 1.0) {
-			for (size_t i = 0; i < samples.size(); ++i)
-				EXPECT_EQ(100 + i, samples[i]);
-		}
 		for (int64_t sample : {0, 1, 17, 48000, 1234567}) {
 			auto roundtrip = playback.PlaybackToSource(playback.SourceToPlayback(sample));
 			EXPECT_NEAR(sample, roundtrip, 2);
+		}
+	}
+}
+
+namespace {
+struct ToneProvider : TestAudioProvider<int16_t> {
+	using TestAudioProvider<int16_t>::TestAudioProvider;
+	mutable int64_t samples_read = 0;
+
+	void FillBuffer(void *buf, int64_t start, int64_t count) const override {
+		samples_read += count;
+		auto out = static_cast<int16_t *>(buf);
+		for (int64_t i = start; i < start + count; ++i) {
+			int frequency = i < 2 * sample_rate ? 440 : 880;
+			*out++ = static_cast<int16_t>(16000 * std::sin(6.283185307179586 * frequency * (i % sample_rate) / sample_rate));
+		}
+	}
+};
+
+double frequency_at(std::vector<int16_t> const& audio, int start) {
+	int crossings = 0;
+	for (int i = start; i < start + 12000; ++i)
+		if (audio[i] <= 0 && audio[i + 1] > 0) ++crossings;
+	return crossings * 4.0;
+}
+}
+
+TEST(lagi_audio, playback_rate_changes_tone_timing_but_preserves_pitch) {
+	ToneProvider source(4);
+	for (double rate : {0.5, 0.75, 1.25, 1.5, 2.0}) {
+		SCOPED_TRACE(rate);
+		agi::PlaybackAudioProvider playback(&source, rate);
+		std::vector<int16_t> audio(playback.GetNumSamples());
+		playback.GetAudio(audio.data(), 0, audio.size());
+		int change = static_cast<int>(96000 / rate);
+		EXPECT_NEAR(440, frequency_at(audio, change - 18000), 8);
+		EXPECT_NEAR(880, frequency_at(audio, change + 6000), 8);
+	}
+}
+
+TEST(lagi_audio, playback_rate_seeks_read_only_near_target) {
+	ToneProvider source(3600);
+	for (double rate : {0.5, 1.5, 2.0}) {
+		agi::PlaybackAudioProvider playback(&source, rate);
+		std::vector<int16_t> audio(13000);
+		for (int second : {3500, 1, 3599}) {
+			source.samples_read = 0;
+			playback.GetAudio(audio.data(), playback.SourceToPlayback(second * 48000), audio.size());
+			EXPECT_LT(source.samples_read, 2 * 48000);
+			EXPECT_NEAR(second == 1 ? 440 : 880, frequency_at(audio, 0), 8);
 		}
 	}
 }
@@ -109,11 +153,12 @@ TEST(lagi_audio, playback_rate_chunk_boundaries_are_continuous) {
 	TestAudioProvider<int16_t> source;
 	for (double rate : {0.5, 0.75, 1.25, 1.5, 2.0}) {
 		agi::PlaybackAudioProvider playback(&source, rate);
+		agi::PlaybackAudioProvider streaming(&source, rate);
 		std::vector<int16_t> contiguous(10003), chunked(contiguous.size());
 		playback.GetAudio(contiguous.data(), 1300, contiguous.size());
 		for (size_t offset = 0; offset < chunked.size();) {
 			auto count = std::min<size_t>(137, chunked.size() - offset);
-			playback.GetAudio(chunked.data() + offset, 1300 + offset, count);
+			streaming.GetAudio(chunked.data() + offset, 1300 + offset, count);
 			offset += count;
 		}
 		EXPECT_EQ(contiguous, chunked);
