@@ -622,10 +622,11 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn render_menu(&self, window: &mut Window, sidebar_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_menu(&self, window: &mut Window, sidebar_width: f32, collapsed: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
-        let collapsed = sidebar_width <= 80.;
         let toggle_label = if collapsed { "展开侧栏" } else { "折叠侧栏" };
+        let expansion = ((sidebar_width - SIDEBAR_RAIL) / (SIDEBAR_WIDTH - SIDEBAR_RAIL)).clamp(0., 1.);
+        let inset = (1. - expansion) * (SIDEBAR_RAIL - 56.) / 2.;
         let geometry = self.sidebar_rows.borrow();
         let mut row_index = 0usize;
         let indicator_top = self.sidebar_hover_row.and_then(|index| {
@@ -644,23 +645,26 @@ impl Workspace {
             .py_4()
             .overflow_y_scrollbar();
         for &(group, panels) in PANEL_GROUPS {
-            navigation = navigation.when(!collapsed, |nav| nav.child(
+            navigation = navigation.when(expansion > 0., |nav| nav.child(
                 div()
-                    .mt_4()
-                    .mb_2()
+                    .mt(px(16. * expansion))
+                    .mb(px(12. * expansion - 4.))
                     .px_2()
-                    .text_size(px(11.))
+                    .opacity(expansion)
+                    .whitespace_nowrap()
+                    .text_size(px(crate::workspace_theme::WORKSPACE_DETAIL))
                     .text_color(p.muted)
-                    .h(px(14.))
+                    .h(px(14. * expansion))
+                    .flex_shrink_0()
                     .overflow_hidden()
                     .child(group),
             ));
             for &panel in panels {
                 let selected = panel == Panel::Subtitles;
-                let content = div().h_flex().w_full().items_center().gap_2()
-                    .child(Icon::new(panel.icon()).size(px(15.)))
-                    .when(collapsed, |row| row.justify_center())
-                    .when(!collapsed, |row| row.child(div().text_size(px(13.)).whitespace_nowrap().child(panel.label())));
+                let content = div().h_flex().w_full().overflow_hidden().items_center().gap_2()
+                    .child(div().ml(px(inset)).flex_shrink_0().child(Icon::new(panel.icon()).size(px(15.))))
+                    .when(expansion > 0., |row| row.child(div().opacity(expansion)
+                        .text_size(px(crate::workspace_theme::WORKSPACE_TEXT)).whitespace_nowrap().child(panel.label())));
                 let button = Button::new(format!("panel-{}", panel.label()))
                     .rounded(gpui_kit::px(999.))
                     .small()
@@ -731,11 +735,12 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
-                    .when(!collapsed, |header| header.child(div().absolute().left(px(12.)).w(px(104.))
+                    .when(expansion > 0., |header| header.child(div().absolute().opacity(expansion)
+                        .left(px(12.)).w(px((sidebar_width - 60. - inset).max(0.)))
                         .overflow_hidden()
                         .v_flex().whitespace_nowrap()
                         .child(div().font_semibold().text_size(px(15.)).child("Neo Aegisub"))
-                        .child(div().text_size(px(11.)).text_color(p.muted).child("字幕工作台"))))
+                        .child(div().text_size(px(crate::workspace_theme::WORKSPACE_DETAIL)).text_color(p.muted).child("字幕工作台"))))
                     .child(
                         // Button::icon() renders nothing inside this header row,
                         // so the icon goes in as an explicit child like the nav
@@ -745,7 +750,7 @@ impl Workspace {
                             .ml_auto()
                             .small()
                             .size(px(32.)).p_0()
-                            .when(collapsed, |button| button.mr_auto())
+                            .mr(px(inset))
                             .ghost()
                             .accessibility_label(toggle_label)
                             .tooltip(toggle_label)

@@ -29,12 +29,16 @@ impl Render for Workspace {
         );
         let size = window.viewport_size();
         let portrait = size.height > size.width;
+        let collapsed = self.sidebar_collapsed.unwrap_or(size.width < px(1150.));
         let sidebar_width = if portrait {
             0.
-        } else if self.sidebar_collapsed.unwrap_or(size.width < px(1150.)) {
-            if cfg!(target_os = "macos") { 80. } else { 60. }
         } else {
-            164.
+            gpui_kit::base::transition(
+                "sidebar-width",
+                if collapsed { SIDEBAR_RAIL } else { SIDEBAR_WIDTH },
+                gpui_kit::base::Transition::new(Duration::from_millis(240)),
+                window, cx,
+            )
         };
         if self.detached.is_none() && std::mem::take(&mut self.title_dirty) {
             window.set_window_title(if self.snapshot.file.is_empty() {
@@ -574,6 +578,7 @@ impl Render for Workspace {
                 .flex_shrink_0()
                 .px_3()
                 .gap_4()
+                .text_size(px(crate::workspace_theme::WORKSPACE_DETAIL))
                 .items_center()
                 .justify_between()
                 .bg(p.surface)
@@ -585,7 +590,6 @@ impl Render for Workspace {
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .text_size(px(11.))
                         .text_color(muted)
                         .child(self.status.clone()),
                 )
@@ -596,7 +600,6 @@ impl Render for Workspace {
                             .flex_shrink_0()
                             .gap_3()
                             .items_center()
-                            .text_size(px(11.))
                             .text_color(muted)
                             .child(div().flex_shrink_0().child(label))
                             .children(items.into_iter().map(|(key, text)| {
@@ -613,7 +616,6 @@ impl Render for Workspace {
                                             .bg(p.inset)
                                             .border_1()
                                             .border_color(border)
-                                            .text_size(px(10.))
                                             .child(key),
                                     )
                                     .child(div().child(text))
@@ -624,7 +626,6 @@ impl Render for Workspace {
                     div()
                         .h_flex()
                         .gap_3()
-                        .text_xs()
                         .text_color(muted)
                         .child(if self.snapshot.video {
                             let frame = if self.video_view.frame >= 0 {
@@ -643,7 +644,7 @@ impl Render for Workspace {
         // legacy menu bar, no document toolbar.
         let detached = self.detached.is_some();
         let workspace = root
-            .when(!detached && !portrait, |v| v.child(self.render_menu(window, sidebar_width, cx)))
+            .when(!detached && !portrait, |v| v.child(self.render_menu(window, sidebar_width, collapsed, cx)))
             .child(
                 div()
                     .v_flex()

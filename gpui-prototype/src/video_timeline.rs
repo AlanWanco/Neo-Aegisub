@@ -453,7 +453,7 @@ impl VideoTimeline {
                         div().h_flex().flex_wrap().items_center().gap_3().child(
                             div()
                                 .font_family(Theme::global(cx).mono_font_family.clone())
-                                .text_size(px(11.))
+                                .text_size(px(crate::workspace_theme::WORKSPACE_DETAIL))
                                 .text_color(p.muted)
                                 .child(format!(
                                     "{} / {} · 帧 {} / {} · {:.2}× · 字幕 #{on_screen}",
@@ -467,7 +467,7 @@ impl VideoTimeline {
                     )
                     .child(
                         controls.child(
-                            div().ml_2().text_size(px(11.)).text_color(p.muted).child(
+                            div().ml_2().text_size(px(crate::workspace_theme::WORKSPACE_DETAIL)).text_color(p.muted).child(
                                 active
                                     .map(|line| {
                                         format!("当前句帧 {}–{}", line.start_frame, line.end_frame)

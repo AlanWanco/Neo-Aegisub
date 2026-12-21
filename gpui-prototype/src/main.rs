@@ -78,9 +78,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use image::Frame as VideoImageFrame;
 use script_dialog::{ScriptDialogRequest, ScriptDialogState};
+use visual_panel::{ViewTool, VisualPanel, VisualReply};
 use workspace_theme::Palette;
 
-use visual_panel::{ViewTool, VisualPanel, VisualReply};
+const SIDEBAR_RAIL: f32 = if cfg!(target_os = "macos") { 80. } else { 60. };
+const SIDEBAR_WIDTH: f32 = 164.;
+
 
 use video_timeline::VideoTimeline;
 
@@ -1167,7 +1170,7 @@ fn tag_text_badge(text: &'static str, color: gpui_kit::Hsla) -> gpui_kit::Div {
         .bg(color.opacity(0.16))
         .child(
             div()
-                .text_size(px(9.))
+                .text_size(px(workspace_theme::WORKSPACE_DETAIL))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(color)
                 .child(text),

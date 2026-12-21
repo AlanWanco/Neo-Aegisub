@@ -933,7 +933,7 @@ impl Workspace {
                                     .gap_2()
                                     .flex_shrink_0()
                                     .child(Icon::new(IconName::Pencil).size(px(15.)).text_color(p.muted))
-                                    .child(div().text_sm().font_semibold().child("文本编辑")),
+                                    .child(div().text_size(px(crate::workspace_theme::WORKSPACE_TEXT)).font_semibold().child("文本编辑")),
                             )
                             .child(
                                 div()
@@ -1066,10 +1066,10 @@ impl Workspace {
                             .size(px(15.))
                             .text_color(p.muted),
                     )
-                    .child(div().text_sm().font_semibold().child("字幕列表"))
+                    .child(div().text_size(px(crate::workspace_theme::WORKSPACE_TEXT)).font_semibold().child("字幕列表"))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(crate::workspace_theme::WORKSPACE_DETAIL))
                             .text_color(p.muted)
                             .child(format!("{} 行", row_count)),
                     )

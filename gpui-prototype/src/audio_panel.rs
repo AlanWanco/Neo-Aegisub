@@ -809,7 +809,7 @@ impl Render for AudioCursor {
                         .text_center()
                         .whitespace_nowrap()
                         .font_family(Theme::global(cx).mono_font_family.clone())
-                        .text_size(px(11.))
+                        .text_size(px(crate::workspace_theme::WORKSPACE_DETAIL))
                         .text_color(rgb(0xffffff))
                         .bg(gpui_kit::rgba(0x101519e6))
                         .rounded(px(3.))
@@ -1994,7 +1994,7 @@ impl AudioPanel {
                     .h_flex()
                     .items_center()
                     .gap_1()
-                    .text_sm()
+                    .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
                     .text_color(p.muted_foreground)
                     .child(Icon::new(IconName::Volume2).size(px(15.)))
                     .child(format!("{}%", state.volume)),
@@ -2166,7 +2166,7 @@ impl AudioPanel {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_sm()
+                    .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
                     .font_semibold()
                     .child("音频波形"),
             )
@@ -2175,7 +2175,7 @@ impl AudioPanel {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
                     .text_color(Theme::global(cx).muted_foreground)
                     .when(!cfg!(target_os = "macos") || !snapshot.show_toolbar, |label| {
                         label.children(snapshot.subtitle_filename().map(str::to_owned))
@@ -2185,7 +2185,7 @@ impl AudioPanel {
                 div()
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .text_size(px(11.))
+                    .text_size(px(crate::workspace_theme::WORKSPACE_DETAIL))
                     .text_color(Theme::global(cx).muted_foreground)
                     .child(hint),
             );
@@ -2277,17 +2277,20 @@ impl AudioPanel {
                                 .w(px(1.5))
                                 .h(px(5.))
                                 .bg(ink.opacity(0.55)),
-                        )
-                        .child(
+                        );
+                    // Leave room for a full h:mm:ss.cc label after the tick.
+                    if width * (1. - fraction) >= 3. + 6. * crate::workspace_theme::WORKSPACE_DETAIL {
+                        ruler = ruler.child(
                             div()
                                 .absolute()
                                 .top(px(1.))
-                                .left(relative((fraction + 3. / width).min(0.98)))
+                                .left(relative(fraction + 3. / width))
                                 .whitespace_nowrap()
-                                .text_size(px(9.5))
+                                .text_size(px(crate::workspace_theme::WORKSPACE_DETAIL))
                                 .text_color(ink.opacity(0.85))
                                 .child(format_time(mark)),
                         );
+                    }
                 }
                 mark += step;
             }
@@ -2493,7 +2496,7 @@ impl AudioPanel {
                     .h_flex()
                     .items_center()
                     .gap_1()
-                    .text_xs()
+                    .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
                     .text_color(Theme::global(cx).muted_foreground)
                     .child(Icon::new(IconName::AudioLines).size(px(15.)))
                     .child(format!("{}%", self.gain)),

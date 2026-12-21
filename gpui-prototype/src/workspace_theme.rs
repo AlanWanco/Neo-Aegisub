@@ -69,8 +69,12 @@ impl AssetSource for StudioAssets {
     }
 }
 
+pub const WORKSPACE_TEXT: f32 = 13.;
+pub const WORKSPACE_DETAIL: f32 = 11.;
+
 /// Corner radius scale. Every container and control picks from these three so
 /// the surfaces read as one family instead of a pile of one-off values.
+
 pub const RADIUS_SM: f32 = 8.0;
 pub const RADIUS_MD: f32 = 12.0;
 pub const RADIUS_LG: f32 = 16.0;

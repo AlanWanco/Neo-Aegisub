@@ -1143,7 +1143,7 @@ impl Workspace {
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
                     .text_color(p.muted)
                     .w(px(48.))
                     .text_center()
@@ -1280,7 +1280,7 @@ impl Workspace {
                         div()
                             .id("video-surface-title")
                             .flex_shrink_0()
-                            .text_size(px(12.))
+                            .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
                             .font_semibold()
                             .when(!popped, |title| {
                                 title
