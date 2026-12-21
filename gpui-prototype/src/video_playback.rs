@@ -524,6 +524,12 @@ impl Workspace {
             self.snapshot.playback_rate,
             frame_secs,
         );
+        // Preserve the requested visibility while Win32 hides owned popups.
+        // A playback tick must not re-show either layer with SWP_SHOWWINDOW.
+        #[cfg(target_os = "windows")]
+        if self.native_visible && !crate::tool_window::can_show_video(window) {
+            return;
+        }
         surface.place(viewport, self.native_visible);
         if self.native_visible
             && let Some(layer) = self.subtitle_layer.as_mut()

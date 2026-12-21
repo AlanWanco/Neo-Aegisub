@@ -1,6 +1,56 @@
 use anyhow::{Result, bail};
 use gpui_kit::Window;
 
+#[cfg(target_os = "windows")]
+mod owned_popups {
+    type Subclass = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(hwnd: isize, proc: Subclass, id: usize, data: usize) -> i32;
+        fn DefSubclassProc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowOwnedPopups(hwnd: isize, show: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+
+    unsafe extern "system" fn on_message(
+        hwnd: isize,
+        msg: u32,
+        wp: usize,
+        lp: isize,
+        _: usize,
+        _: usize,
+    ) -> isize {
+        const WM_SHOWWINDOW: u32 = 0x0018;
+        // Minimizing the workspace hides its tools without minimizing them.
+        // Propagate that transition to the tool's own video and subtitle popups.
+        if msg == WM_SHOWWINDOW {
+            unsafe { ShowOwnedPopups(hwnd, (wp != 0) as i32) };
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
+
+    pub(super) fn install(hwnd: isize) -> bool {
+        unsafe { SetWindowSubclass(hwnd, on_message, 0, 0) != 0 }
+    }
+
+    pub(super) fn visible(hwnd: isize) -> bool {
+        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn can_show_video(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    matches!(HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
+        Ok(RawWindowHandle::Win32(handle)) if owned_popups::visible(handle.hwnd.get()))
+}
+
 /// Keep a tool above its owning workspace without making either window modal.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn attach(child: &Window, parent: &Window) -> Result<()> {
@@ -71,6 +121,10 @@ pub fn attach(child: &Window, parent: &Window) -> Result<()> {
                     return Err(std::io::Error::from_raw_os_error(error as i32).into());
                 }
             }
+            anyhow::ensure!(
+                owned_popups::install(child.hwnd.get()),
+                "could not synchronize owned popup visibility"
+            );
             Ok(())
         }
         _ => bail!("unsupported native tool window handles"),
