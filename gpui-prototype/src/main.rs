@@ -793,6 +793,24 @@ struct LineStyle {
 }
 
 impl LineStyle {
+    fn edge_band(&self, top: bool) -> impl IntoElement + use<> {
+        let colors = [self.outline, self.primary];
+        canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let radius = bounds.size.height / 2.;
+            let half = bounds.size.width / 2.;
+            let thickness = px(3.);
+            let y = if top { bounds.top() } else { bounds.bottom() - thickness };
+            // Reveal a horizontal slice of the capsule so only the outer edge curves.
+            for (x, color) in [bounds.left(), bounds.left() + half].into_iter().zip(colors) {
+                let clip = gpui_kit::Bounds::new(gpui_kit::point(x, y), size(half, thickness));
+                window.with_content_mask(Some(gpui_kit::ContentMask { bounds: clip }), |window| {
+                    let ink = gpui_kit::Hsla::from(gpui_kit::rgb(color)).opacity(0.45);
+                    window.paint_quad(gpui_kit::fill(bounds, ink).corner_radii(radius));
+                });
+            }
+        }).absolute().inset_0().size_full()
+    }
+
     fn swatch(&self, height: f32) -> gpui_kit::Div {
         let radius = px(height / 2.);
         div().h_flex().h(px(height)).flex_shrink_0()
@@ -1079,9 +1097,8 @@ fn line_field_row(
                     let index = options.iter().position(|style| style.name == current);
                     let previous = index.and_then(|i| i.checked_sub(1)).and_then(|i| options.get(i));
                     let next = options.get(index.map_or(0, |i| i + 1));
-                    let preview = |style: &LineStyle| style.swatch(3.).opacity(0.45).absolute().left(px(16.)).right(px(16.));
-                    let above = previous.map(|s| preview(s).top_0());
-                    let below = next.map(|s| preview(s).bottom_0());
+                    let above = previous.map(|s| s.edge_band(true));
+                    let below = next.map(|s| s.edge_band(false));
                     let arrow = |icon, available| {
                         Icon::new(icon)
                             .size(px(12.))
