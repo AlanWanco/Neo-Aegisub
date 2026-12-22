@@ -130,6 +130,8 @@ impl Workspace {
             DocumentAction::Open(request) => return self.submit(request, None, cx),
             DocumentAction::Quit => return cx.quit(),
             DocumentAction::New => "subtitle/new",
+            // Discarding an untitled document already closed it in the host.
+            DocumentAction::Close if self.snapshot.file.is_empty() && !self.snapshot.modified => return,
             DocumentAction::Close => "subtitle/close",
         };
         self.submit(json!({"op":"command", "name":name}), None, cx);

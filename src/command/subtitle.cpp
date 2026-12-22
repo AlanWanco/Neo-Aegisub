@@ -225,6 +225,11 @@ struct subtitle_close final : public Command {
 	STR_MENU("Close Subtitles")
 	STR_DISP("Close Subtitles")
 	STR_HELP("Close Subtitles")
+	CMD_TYPE(COMMAND_VALIDATE)
+
+	bool Validate(const agi::Context *c) override {
+		return c->subsController->HasFile() || c->subsController->IsModified();
+	}
 
 	void operator()(agi::Context *c) override {
 		if (c->subsController->IsModified()) {
