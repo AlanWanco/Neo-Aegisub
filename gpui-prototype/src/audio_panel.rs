@@ -852,6 +852,7 @@ fn zoom_span(text: &str) -> Option<i64> {
 }
 
 pub struct AudioPanel {
+    toggle_scroll: gpui_kit::ScrollHandle,
     adjustments_open: bool,
     adjustments_height: Rc<std::cell::Cell<f32>>,
     zoom_editor: Option<(Entity<InputState>, gpui_kit::Subscription)>,
@@ -899,6 +900,7 @@ impl AudioPanel {
             mode: "waveform",
             view_start: 0,
             span: DEFAULT_SPAN,
+            toggle_scroll: gpui_kit::ScrollHandle::new(),
             adjustments_open: false,
             adjustments_height: Rc::new(std::cell::Cell::new(0.)),
             zoom_editor: None,
@@ -1549,9 +1551,7 @@ impl AudioPanel {
                 cx.notify();
             },
         );
-        let mut controls = div().h_flex().w_full().flex_wrap().gap_1p5().items_center()
-            .flex_shrink_0()
-            .child(div().h_flex().flex_shrink_0().gap_1().child(transport).child(mode_seg));
+        let mut controls = div().h_flex().flex_shrink_0().gap_1p5().items_center();
         for (id, label, command, active, tip) in [
             (
                 "audio-auto-commit",
@@ -1619,8 +1619,30 @@ impl AudioPanel {
             ),
             "美杜莎模式：把全局时间热键换成音频编辑热键",
         ));
-        controls = controls.child(
-            Button::new("audio-hotkeys")
+        let scroll = self.toggle_scroll.clone();
+        let surface = crate::workspace_theme::Palette::current(cx).surface;
+        let toggles = div().relative().flex_1().min_w_0().h(px(30.))
+            .child(div().id("audio-toggle-scroll").size_full().h_flex().overflow_x_scroll()
+                .track_scroll(&scroll).child(controls))
+            .child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                let offset = -scroll.offset().x;
+                let remaining = scroll.max_offset().x - offset;
+                for (left, hidden) in [(true, offset), (false, remaining)] {
+                    if hidden <= px(0.) { continue; }
+                    let width = hidden.min(px(18.)).min(bounds.size.width / 2.);
+                    let x = if left { bounds.left() } else { bounds.right() - width };
+                    let fade = gpui_kit::linear_gradient(
+                        if left { 90. } else { 270. },
+                        gpui_kit::linear_color_stop(surface, 0.),
+                        gpui_kit::linear_color_stop(surface.opacity(0.), 1.),
+                    );
+                    window.paint_quad(fill(Bounds::new(point(x, bounds.top()), size(width, bounds.size.height)), fade));
+                }
+            }).absolute().inset_0().size_full());
+        let mut controls = div().h_flex().w_full().gap_1p5().items_center().flex_shrink_0()
+            .child(div().h_flex().flex_shrink_0().gap_1().child(transport).child(mode_seg))
+            .child(toggles)
+            .child(Button::new("audio-hotkeys")
                 .child(Icon::new(IconName::Keyboard).size(px(15.)))
                 .rounded(px(999.))
                 .small()

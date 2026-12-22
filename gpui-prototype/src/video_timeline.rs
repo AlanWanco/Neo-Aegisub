@@ -1,4 +1,4 @@
-use gpui_kit::base::{Disableable, Selectable, Slider as BaseSlider, SliderIndicator, SliderTrack};
+use gpui_kit::base::{Disableable, ElementExt, Selectable, Slider as BaseSlider, SliderIndicator, SliderTrack};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::{
     StyledExt, Theme,
@@ -48,6 +48,7 @@ pub struct VideoTimeline {
     pub resume_after_drag: bool,
     pub hovering_scrubber: bool,
     pub five_second_arrows: bool,
+    controls_width: std::rc::Rc<std::cell::Cell<f32>>,
     _events: Subscription,
 }
 
@@ -84,6 +85,7 @@ impl VideoTimeline {
             resume_after_drag: false,
             hovering_scrubber: false,
             five_second_arrows: false,
+            controls_width: Default::default(),
             _events: events,
         }
     }
@@ -270,10 +272,20 @@ impl VideoTimeline {
 
     pub fn render(&self, snapshot: &Snapshot, cx: &mut Context<Workspace>) -> impl IntoElement {
         let p = Palette::current(cx);
-        let mut controls = div().h_flex().flex_wrap().gap_1().items_center()
+        let width = self.controls_width.clone();
+        let space = ((width.get() - 620.) / 160.).clamp(0., 1.);
+        let compact = width.get() < 590.;
+        let padding = px(5. + 8. * space);
+        let chip_padding = px(if compact { 4. } else { 6. + 6. * space });
+        let mut controls = div().id("video-transport").h_flex().w_full().flex_wrap()
+            .gap(px(1. + 3. * space)).items_center()
+            .on_prepaint(move |bounds, window, _| {
+                let measured = f32::from(bounds.size.width);
+                if width.replace(measured) != measured { window.request_animation_frame(); }
+            })
             .child(
                 Button::new("video-loop-playback")
-                    .small().ghost()
+                    .small().ghost().px(px(5. + 3. * space))
                     .child(gpui_kit::component::Icon::new(IconName::Repeat).size(px(15.)))
                     .accessibility_label("循环播放")
                     .tooltip("循环播放；播放当前行时循环该行，手动暂停不重播")
@@ -284,7 +296,7 @@ impl VideoTimeline {
                     })),
             )
             .child(
-                Button::new("play-video").rounded(gpui_kit::px(999.)).small().px(gpui_kit::px(13.)).py(gpui_kit::px(3.))
+                Button::new("play-video").rounded(gpui_kit::px(999.)).small().px(padding).py(gpui_kit::px(3.))
                     .icon(if snapshot.playing { IconName::Pause } else { IconName::Play })
                     .label(if snapshot.playing { "暂停" } else { "播放" })
                     .primary()
@@ -294,7 +306,7 @@ impl VideoTimeline {
                         view.invoke(json!({"op":"command", "name":if view.snapshot.playing { "video/stop" } else { "video/play" }}), cx);
                     })),
             )
-            .child(div().w(px(1.)).h(px(16.)).mx_2().bg(p.divider));
+            .child(div().w(px(1.)).h(px(16.)).mx(px(2. + 6. * space)).bg(p.divider));
         for (id, label, icon, command) in [
             (
                 "previous-keyframe",
@@ -337,13 +349,13 @@ impl VideoTimeline {
             let button = Button::new(id)
                     .rounded(gpui_kit::px(999.))
                     .small()
-                    .px(gpui_kit::px(13.))
+                    .px(padding)
                     .py(gpui_kit::px(3.))
                     .when(!id.starts_with("line-"), |button| {
                         button.child(gpui_kit::component::Icon::new(icon).size(gpui_kit::px(15.)))
                     })
                     .when(id.starts_with("line-"), |button| {
-                        button.icon(icon).label(label)
+                        button.when(!compact, |button| button.icon(icon)).label(label)
                     })
                     .accessibility_label(label)
                     .tooltip(label)
@@ -376,6 +388,7 @@ impl VideoTimeline {
                 snapshot.video_show_keyframes,
                 false,
             )
+            .px(chip_padding)
             .on_click(cx.listener(|view, _, _, cx| {
                 let value = if view.snapshot.video_show_keyframes { "0" } else { "1" };
                 view.preferences_request(
@@ -387,6 +400,7 @@ impl VideoTimeline {
             crate::page::toggle_chip(cx, "video-arrow-step",
                 if self.five_second_arrows { "左右键 5 秒" } else { "左右键 1 帧" },
                 self.five_second_arrows, false)
+                .px(chip_padding)
                 .on_click(cx.listener(|view, _, window, cx| {
                     view.timeline.five_second_arrows = !view.timeline.five_second_arrows;
                     view.claim_key_focus(crate::KeyFocus::Video, window, cx);
@@ -400,6 +414,7 @@ impl VideoTimeline {
                 snapshot.appearance.seek_on_double_click,
                 false,
             )
+            .px(chip_padding)
             .on_click(cx.listener(|view, _, _, cx| {
                 let value = if view.snapshot.appearance.seek_on_double_click {
                     "0"

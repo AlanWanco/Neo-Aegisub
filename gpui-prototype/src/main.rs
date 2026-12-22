@@ -1079,7 +1079,7 @@ fn line_field_row(
                     let index = options.iter().position(|style| style.name == current);
                     let previous = index.and_then(|i| i.checked_sub(1)).and_then(|i| options.get(i));
                     let next = options.get(index.map_or(0, |i| i + 1));
-                    let preview = |style: &LineStyle| style.swatch(1.).opacity(0.45).absolute().left(px(16.)).right(px(16.));
+                    let preview = |style: &LineStyle| style.swatch(3.).opacity(0.45).absolute().left(px(16.)).right(px(16.));
                     let above = previous.map(|s| preview(s).top_0());
                     let below = next.map(|s| preview(s).bottom_0());
                     let arrow = |icon, available| {
@@ -1104,11 +1104,13 @@ fn line_field_row(
                                 let styles = options.clone();
                                 let choice = options[i].name.clone();
                                 let target = weak.clone();
-                                menu = menu.item(PopupMenuItem::element(move |_, _| {
+                                menu = menu.item(PopupMenuItem::element(move |_, cx| {
                                     let style = &styles[i];
                                     div().h_flex().flex_1().min_w_0().items_center().gap_2()
                                         .child(div().flex_1().min_w_0().truncate().child(style.name.clone()))
-                                        .child(style.swatch(4.).opacity(0.65).w(px(48.)))
+                                        .child(div().flex_shrink_0().rounded_full().border_1()
+                                            .border_color(Palette::current(cx).text.opacity(0.32))
+                                            .child(style.swatch(4.).opacity(0.65).w(px(48.))))
                                 }).on_click(
                                     move |_, window, cx| {
                                         let _ = target.update(cx, |view, cx| {
