@@ -222,9 +222,9 @@ struct subtitle_new final : public Command {
 
 struct subtitle_close final : public Command {
 	CMD_NAME("subtitle/close")
-	STR_MENU("Close")
-	STR_DISP("Close")
-	STR_HELP("Close")
+	STR_MENU("Close Subtitles")
+	STR_DISP("Close Subtitles")
+	STR_HELP("Close Subtitles")
 
 	void operator()(agi::Context *c) override {
 		if (c->subsController->IsModified()) {

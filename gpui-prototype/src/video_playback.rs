@@ -1100,15 +1100,19 @@ impl Workspace {
     ) -> impl IntoElement {
         let p = Palette::current(cx);
         let readout = if self.snapshot.video {
-            format!(
-                "帧 {:05} · {:.2}:1 · {} fps",
-                self.snapshot.frame,
+            use std::fmt::Write;
+            let mut text = format!(
+                "{:.2}:1 · {} fps",
                 self.snapshot.aspect,
                 self.snapshot
                     .fps
                     .map(|fps| format!("{fps:.3}"))
                     .unwrap_or_else(|| "VFR".into())
-            )
+            );
+            if let Some(line) = self.snapshot.lines.iter().find(|line| line.id == self.snapshot.active) {
+                let _ = write!(text, " · 当前句帧 {}–{}", line.start_frame, line.end_frame);
+            }
+            text
         } else {
             "未加载视频".into()
         };
@@ -1348,13 +1352,13 @@ impl Workspace {
                     .border_t_1()
                     .border_color(p.divider)
                     .text_color(p.muted)
-                    .child(div().child(readout))
+                    .child(div().flex_shrink_0().child(readout))
                     .when(f32::from(window.viewport_size().width) > 1100., |v| {
-                        v.child(if self.active_panel == Panel::Visual {
+                        v.child(div().min_w_0().truncate().child(if self.active_panel == Panel::Visual {
                             "先选择画面拖动或画面缩放工具"
                         } else {
                             "滚轮缩放与拖动在视频区域中进行"
-                        })
+                        }))
                     }),
             )
             .child(self.timeline.render(&self.snapshot, cx))

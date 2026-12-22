@@ -1872,8 +1872,12 @@ msgstr "新建字幕"
 msgid "New subtitles"
 msgstr "新建字幕"
 
-#: ../src/command/subtitle.cpp:255 ../src/command/subtitle.cpp:256
-#: ../src/command/subtitle.cpp:257 ../src/dialog_progress.cpp:264
+#: ../src/command/subtitle.cpp:225 ../src/command/subtitle.cpp:226
+#: ../src/command/subtitle.cpp:227
+msgid "Close Subtitles"
+msgstr "关闭字幕"
+
+#: ../src/dialog_progress.cpp:264
 #: ../src/dialog_style_manager.cpp:326
 msgid "Close"
 msgstr "关闭"

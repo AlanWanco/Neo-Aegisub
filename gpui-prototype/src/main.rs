@@ -603,8 +603,9 @@ struct Progress {
     cancellable: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum DocumentAction {
+    Open(Value),
     Quit,
     New,
     Close,
@@ -784,6 +785,22 @@ struct ColorDialog {
     recent: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct LineStyle {
+    name: String,
+    outline: u32,
+    primary: u32,
+}
+
+impl LineStyle {
+    fn swatch(&self, height: f32) -> gpui_kit::Div {
+        let radius = px(height / 2.);
+        div().h_flex().h(px(height)).flex_shrink_0()
+            .child(div().flex_1().h_full().rounded_l(radius).bg(gpui_kit::rgb(self.outline)))
+            .child(div().flex_1().h_full().rounded_r(radius).bg(gpui_kit::rgb(self.primary)))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct Snapshot {
     #[serde(default)]
@@ -854,9 +871,8 @@ struct Snapshot {
     active: i64,
     #[serde(default)]
     selected: Vec<i64>,
-    /// Style names in the script, for the line property dropdown.
     #[serde(default)]
-    styles: Vec<String>,
+    styles: Arc<[LineStyle]>,
     #[serde(default)]
     text_selection: [usize; 2],
     #[serde(default)]
@@ -1008,13 +1024,13 @@ impl Workspace {
         self.style_scroll = None;
         let styles = &self.snapshot.styles;
         let current = self.property_inputs["style"].read(cx).value();
-        let next = match styles.iter().position(|s| s.as_str() == current.as_ref()) {
+        let next = match styles.iter().position(|s| s.name == current.as_ref()) {
             Some(index) if y > 0. => index.checked_sub(1),
             Some(index) => Some(index + 1),
             None => Some(0),
         };
-        if let Some(name) = next.and_then(|index| styles.get(index)) {
-            self.choose_line_style(name.clone(), window, cx);
+        if let Some(style) = next.and_then(|index| styles.get(index)) {
+            self.choose_line_style(style.name.clone(), window, cx);
         }
     }
 }
@@ -1060,33 +1076,40 @@ fn line_field_row(
                     let current = view.property_inputs[key].read(cx).value().to_string();
                     let weak = cx.weak_entity();
                     let disabled = view.selected_line < 0;
-                    let index = options.iter().position(|name| name == &current);
+                    let index = options.iter().position(|style| style.name == current);
+                    let previous = index.and_then(|i| i.checked_sub(1)).and_then(|i| options.get(i));
+                    let next = options.get(index.map_or(0, |i| i + 1));
+                    let preview = |style: &LineStyle| style.swatch(1.).opacity(0.45).absolute().left(px(16.)).right(px(16.));
+                    let above = previous.map(|s| preview(s).top_0());
+                    let below = next.map(|s| preview(s).bottom_0());
                     let arrow = |icon, available| {
                         Icon::new(icon)
                             .size(px(12.))
                             .text_color(if available { p.muted } else { p.muted.opacity(0.3) })
                     };
-                    let has_styles = !disabled && !options.is_empty();
                     let indicator = div()
                         .v_flex()
                         .flex_shrink_0()
                         .items_center()
                         .w(px(14.))
-                        .child(arrow(IconName::ChevronUp, has_styles && index != Some(0)))
-                        .child(arrow(
-                            IconName::ChevronDown,
-                            has_styles && index.is_none_or(|i| i + 1 < options.len()),
-                        ));
+                        .child(arrow(IconName::ChevronUp, !disabled && previous.is_some()))
+                        .child(arrow(IconName::ChevronDown, !disabled && next.is_some()));
                     let select = page::select_trigger_with_indicator(
                         "editor-style-select", current, disabled, indicator,
                     )
                         .h(px(32.))
                         .accessibility_label("样式")
                         .dropdown_menu(move |mut menu, _, _| {
-                            for name in options.iter() {
-                                let choice = name.clone();
+                            for i in 0..options.len() {
+                                let styles = options.clone();
+                                let choice = options[i].name.clone();
                                 let target = weak.clone();
-                                menu = menu.item(PopupMenuItem::new(choice.clone()).on_click(
+                                menu = menu.item(PopupMenuItem::element(move |_, _| {
+                                    let style = &styles[i];
+                                    div().h_flex().flex_1().min_w_0().items_center().gap_2()
+                                        .child(div().flex_1().min_w_0().truncate().child(style.name.clone()))
+                                        .child(style.swatch(4.).opacity(0.65).w(px(48.)))
+                                }).on_click(
                                     move |_, window, cx| {
                                         let _ = target.update(cx, |view, cx| {
                                             view.choose_line_style(choice.clone(), window, cx);
@@ -1094,7 +1117,7 @@ fn line_field_row(
                                     },
                                 ));
                             }
-                            menu.scrollable(true)
+                            menu.min_w(px(160.)).scrollable(true)
                         });
                     div()
                         .h_flex()
@@ -1107,8 +1130,10 @@ fn line_field_row(
                                 .id("editor-style-wheel")
                                 .flex_1()
                                 .min_w_0()
+                                .relative()
                                 .on_scroll_wheel(cx.listener(Workspace::scroll_line_style))
-                                .child(select),
+                                .child(select)
+                                .when(!disabled, |field| field.children(above).children(below)),
                         )
                         .child(
                             Button::new("editor-style-manager")
@@ -1908,7 +1933,7 @@ impl Workspace {
                 timecodes: false,
                 playing: false,
                 audio: AudioState::default(),
-                styles: Vec::new(),
+                styles: Arc::default(),
                 frame: 0,
                 frame_count: 0,
                 video_keyframes: Arc::default(),

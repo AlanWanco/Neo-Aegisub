@@ -127,6 +127,7 @@ impl Workspace {
 
     fn finish_document_action(&mut self, action: DocumentAction, cx: &mut Context<Self>) {
         let name = match action {
+            DocumentAction::Open(request) => return self.submit(request, None, cx),
             DocumentAction::Quit => return cx.quit(),
             DocumentAction::New => "subtitle/new",
             DocumentAction::Close => "subtitle/close",

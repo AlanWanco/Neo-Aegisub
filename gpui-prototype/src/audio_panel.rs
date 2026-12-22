@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Disableable, Selectable};
+use gpui_kit::base::{Disableable, ElementExt, Selectable};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::{
     Icon, StyledExt, Theme,
@@ -852,6 +852,8 @@ fn zoom_span(text: &str) -> Option<i64> {
 }
 
 pub struct AudioPanel {
+    adjustments_open: bool,
+    adjustments_height: Rc<std::cell::Cell<f32>>,
     zoom_editor: Option<(Entity<InputState>, gpui_kit::Subscription)>,
     pub mode: &'static str,
     pub view_start: i64,
@@ -897,6 +899,8 @@ impl AudioPanel {
             mode: "waveform",
             view_start: 0,
             span: DEFAULT_SPAN,
+            adjustments_open: false,
+            adjustments_height: Rc::new(std::cell::Cell::new(0.)),
             zoom_editor: None,
             gain: 800,
             tiles: Vec::new(),
@@ -1473,8 +1477,14 @@ impl AudioPanel {
         height: f32,
         focused: bool,
         line: Option<&crate::Line>,
+        window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> impl IntoElement {
+        let progress = gpui_kit::base::transition(
+            "audio-adjustments",
+            if self.adjustments_open { 1. } else { 0. },
+            gpui_kit::base::Transition::new(Duration::from_millis(220)), window, cx,
+        );
         let state = &snapshot.audio;
         let video = snapshot.video;
         let appearance = &snapshot.appearance;
@@ -1486,13 +1496,6 @@ impl AudioPanel {
                 .py(px(3.))
                 .child(Icon::new(icon).size(px(15.)))
         };
-        let mut controls = div()
-            .h_flex()
-            .max_w_full()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .flex_shrink_0();
         let transport = div()
             .h_flex()
             .gap_1()
@@ -1546,6 +1549,9 @@ impl AudioPanel {
                 cx.notify();
             },
         );
+        let mut controls = div().h_flex().w_full().flex_wrap().gap_1p5().items_center()
+            .flex_shrink_0()
+            .child(div().h_flex().flex_shrink_0().gap_1().child(transport).child(mode_seg));
         for (id, label, command, active, tip) in [
             (
                 "audio-auto-commit",
@@ -1964,82 +1970,6 @@ impl AudioPanel {
                         cx,
                     );
                 }),
-            );
-        let rates = crate::video_timeline::rate_button("audio-rate-cycle", state.rate, cx);
-        let p = Theme::global(cx);
-        let divider = || div().w(px(1.)).h(px(18.)).mx_1().bg(p.border);
-        let sound = div()
-            .h_flex()
-            .gap_1()
-            .items_center()
-            .child(divider())
-            .child(rates)
-            .child(divider())
-            .child(
-                step("audio-volume-down", IconName::Minus)
-                    .accessibility_label("音量 −")
-                    .tooltip("音量 −10%")
-                    .disabled(!state.loaded || state.linked)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let volume = (view.snapshot.audio.volume - 10).clamp(0, 1000);
-                        view.audio_action_fast(
-                            json!({"op":"audio_action", "action":"volume", "value":volume}),
-                            cx,
-                        );
-                    })),
-            )
-            .child(crate::page::with_tooltip(
-                div()
-                    .id("audio-volume-value")
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
-                    .text_color(p.muted_foreground)
-                    .child(Icon::new(IconName::Volume2).size(px(15.)))
-                    .child(format!("{}%", state.volume)),
-                if state.linked {
-                    "播放音量：跟随波形增益"
-                } else {
-                    "播放音量"
-                },
-            ))
-            .child(
-                step("audio-volume-up", IconName::Plus)
-                    .accessibility_label("音量 +")
-                    .tooltip("音量 +10%")
-                    .disabled(!state.loaded || state.linked)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let volume = (view.snapshot.audio.volume + 10).clamp(0, 1000);
-                        view.audio_action_fast(
-                            json!({"op":"audio_action", "action":"volume", "value":volume}),
-                            cx,
-                        );
-                    })),
-            )
-            .child(
-                Button::new("audio-volume-link")
-                    .rounded(px(999.))
-                    .small()
-                    .w(px(32.))
-                    .h(px(28.))
-                    .icon(if state.linked {
-                        IconName::Link
-                    } else {
-                        IconName::Unlink
-                    })
-                    .accessibility_label("音量与波形增益联动")
-                    .tooltip("音量与波形增益联动：开启后播放音量跟随增益，关闭后可独立调节")
-                    .outline()
-                    .selected(state.linked)
-                    .toggled(state.linked)
-                    .disabled(!state.loaded)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.invoke(
-                            json!({"op":"command", "name":"audio/opt/vertical_link"}),
-                            cx,
-                        );
-                    })),
             );
         let mut karaoke = div().v_flex().gap_2().flex_shrink_0();
         if state.karaoke {
@@ -2472,129 +2402,210 @@ impl AudioPanel {
                     .child(hints)
                     .child(scrollbar),
             );
-        let gain_controls = div()
-            .h_flex()
-            .gap_1()
-            .items_center()
-            .child(divider())
-            .child(
-                step("audio-gain-down", IconName::Minus)
-                    .accessibility_label("降低波形增益")
-                    .tooltip("降低波形增益（÷2）")
-                    .disabled(!state.loaded)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let gain = (view.snapshot.audio.gain / 2).max(10);
-                        view.audio_action_fast(
-                            json!({"op":"audio_action", "action":"gain", "value":gain}),
-                            cx,
-                        );
-                    })),
-            )
-            .child(crate::page::with_tooltip(
-                div()
-                    .id("audio-gain-value")
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
-                    .text_color(Theme::global(cx).muted_foreground)
-                    .child(Icon::new(IconName::AudioLines).size(px(15.)))
-                    .child(format!("{}%", self.gain)),
-                if state.linked {
-                    "波形显示增益：同时调整播放音量"
-                } else {
-                    "波形显示增益：只改变画面幅度，不改变播放音量"
-                },
-            ))
-            .child(
-                step("audio-gain-up", IconName::Plus)
-                    .accessibility_label("提高波形增益")
-                    .tooltip("提高波形增益（×2）")
-                    .disabled(!state.loaded)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let gain = (view.snapshot.audio.gain * 2).min(1000);
-                        view.audio_action_fast(
-                            json!({"op":"audio_action", "action":"gain", "value":gain}),
-                            cx,
-                        );
-                    })),
+        let toggle_label = if self.adjustments_open { "收起音频调节" } else { "展开音频调节" };
+        controls = controls.child(
+            step("audio-adjustments-toggle", if self.adjustments_open { IconName::ChevronUp } else { IconName::ChevronDown })
+                .ml_auto()
+                .accessibility_label(toggle_label)
+                .tooltip(toggle_label)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.audio.adjustments_open = !view.audio.adjustments_open;
+                    cx.notify();
+                })),
+        );
+        let mut toolbar = div().v_flex().w_full().flex_shrink_0().child(controls);
+        if progress > 0. {
+            let rates = crate::video_timeline::rate_button("audio-rate-cycle", state.rate, cx);
+            let p = Theme::global(cx);
+            let divider = || div().w(px(1.)).h(px(18.)).mx_1().bg(p.border);
+            let sound = div()
+                .h_flex()
+                .gap_1()
+                .items_center()
+                .child(divider())
+                .child(rates)
+                .child(divider())
+                .child(
+                    step("audio-volume-down", IconName::Minus)
+                        .accessibility_label("音量 −")
+                        .tooltip("音量 −10%")
+                        .disabled(!state.loaded || state.linked)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let volume = (view.snapshot.audio.volume - 10).clamp(0, 1000);
+                            view.audio_action_fast(
+                                json!({"op":"audio_action", "action":"volume", "value":volume}),
+                                cx,
+                            );
+                        })),
+                )
+                .child(crate::page::with_tooltip(
+                    div()
+                        .id("audio-volume-value")
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
+                        .text_color(p.muted_foreground)
+                        .child(Icon::new(IconName::Volume2).size(px(15.)))
+                        .child(format!("{}%", state.volume)),
+                    if state.linked {
+                        "播放音量：跟随波形增益"
+                    } else {
+                        "播放音量"
+                    },
+                ))
+                .child(
+                    step("audio-volume-up", IconName::Plus)
+                        .accessibility_label("音量 +")
+                        .tooltip("音量 +10%")
+                        .disabled(!state.loaded || state.linked)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let volume = (view.snapshot.audio.volume + 10).clamp(0, 1000);
+                            view.audio_action_fast(
+                                json!({"op":"audio_action", "action":"volume", "value":volume}),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("audio-volume-link")
+                        .rounded(px(999.))
+                        .small()
+                        .w(px(32.))
+                        .h(px(28.))
+                        .icon(if state.linked {
+                            IconName::Link
+                        } else {
+                            IconName::Unlink
+                        })
+                        .accessibility_label("音量与波形增益联动")
+                        .tooltip("音量与波形增益联动：开启后播放音量跟随增益，关闭后可独立调节")
+                        .outline()
+                        .selected(state.linked)
+                        .toggled(state.linked)
+                        .disabled(!state.loaded)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.invoke(
+                                json!({"op":"command", "name":"audio/opt/vertical_link"}),
+                                cx,
+                            );
+                        })),
+                );
+            let gain_controls = div()
+                .h_flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    step("audio-gain-down", IconName::Minus)
+                        .accessibility_label("降低波形增益")
+                        .tooltip("降低波形增益（÷2）")
+                        .disabled(!state.loaded)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let gain = (view.snapshot.audio.gain / 2).max(10);
+                            view.audio_action_fast(
+                                json!({"op":"audio_action", "action":"gain", "value":gain}),
+                                cx,
+                            );
+                        })),
+                )
+                .child(crate::page::with_tooltip(
+                    div()
+                        .id("audio-gain-value")
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(crate::workspace_theme::WORKSPACE_TEXT))
+                        .text_color(Theme::global(cx).muted_foreground)
+                        .child(Icon::new(IconName::AudioLines).size(px(15.)))
+                        .child(format!("{}%", self.gain)),
+                    if state.linked {
+                        "波形显示增益：同时调整播放音量"
+                    } else {
+                        "波形显示增益：只改变画面幅度，不改变播放音量"
+                    },
+                ))
+                .child(
+                    step("audio-gain-up", IconName::Plus)
+                        .accessibility_label("提高波形增益")
+                        .tooltip("提高波形增益（×2）")
+                        .disabled(!state.loaded)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let gain = (view.snapshot.audio.gain * 2).min(1000);
+                            view.audio_action_fast(
+                                json!({"op":"audio_action", "action":"gain", "value":gain}),
+                                cx,
+                            );
+                        })),
+                );
+            let zoom_controls = div()
+                .h_flex()
+                .gap_1()
+                .items_center()
+                .child(divider())
+                .child(
+                    Button::new("audio-fit-line")
+                        .child(Icon::new(IconName::Locate).size(px(15.)))
+                        .rounded(gpui_kit::px(999.))
+                        .small()
+                        .px(gpui_kit::px(9.))
+                        .py(gpui_kit::px(3.))
+                        .accessibility_label("定位当前句")
+                        .tooltip("缩放到当前句的时间范围；在波形上滚轮缩放，以鼠标位置为中心")
+                        .disabled(!state.loaded)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.audio.view_start = (view.snapshot.audio.start - 1000).max(0);
+                            view.audio.span = (view.snapshot.audio.end - view.snapshot.audio.start
+                                + 2000)
+                                .clamp(1000, 600000);
+                            view.audio.sync_viewport(cx);
+                            view.refresh_audio(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    step("audio-zoom-out", IconName::Minus)
+                        .accessibility_label("缩小波形")
+                        .tooltip("缩小波形时间轴")
+                        .disabled(!state.loaded)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.audio
+                                .zoom_steps(-1., 0.5, view.snapshot.audio.duration);
+                            view.audio.sync_viewport(cx);
+                            view.refresh_audio(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(self.zoom_control(state.loaded, cx))
+                .child(
+                    step("audio-zoom-in", IconName::Plus)
+                        .accessibility_label("放大波形")
+                        .tooltip("放大波形时间轴")
+                        .disabled(!state.loaded)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.audio.zoom_steps(1., 0.5, view.snapshot.audio.duration);
+                            view.audio.sync_viewport(cx);
+                            view.refresh_audio(cx);
+                            cx.notify();
+                        })),
+                );
+            // Measure the wrapped rows at their natural height inside the animated clip.
+            let height = self.adjustments_height.clone();
+            toolbar = toolbar.child(
+                div().v_flex().w_full().flex_shrink_0().overflow_hidden()
+                    .h(px(progress * height.get())).opacity(progress)
+                    .child(div().id("audio-adjustments-row").h_flex().w_full().flex_shrink_0().flex_wrap().items_center()
+                        .pt_2().gap_1()
+                        .child(gain_controls).child(zoom_controls).child(sound)
+                        .on_prepaint(move |bounds, window, _| {
+                            let measured = f32::from(bounds.size.height);
+                            if height.replace(measured) != measured {
+                                window.request_animation_frame();
+                            }
+                        })),
             );
-        let zoom_controls = div()
-            .h_flex()
-            .gap_1()
-            .items_center()
-            .child(divider())
-            .child(
-                Button::new("audio-fit-line")
-                    .child(Icon::new(IconName::Locate).size(px(15.)))
-                    .rounded(gpui_kit::px(999.))
-                    .small()
-                    .px(gpui_kit::px(9.))
-                    .py(gpui_kit::px(3.))
-                    .accessibility_label("定位当前句")
-                    .tooltip("缩放到当前句的时间范围；在波形上滚轮缩放，以鼠标位置为中心")
-                    .disabled(!state.loaded)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.audio.view_start = (view.snapshot.audio.start - 1000).max(0);
-                        view.audio.span = (view.snapshot.audio.end - view.snapshot.audio.start
-                            + 2000)
-                            .clamp(1000, 600000);
-                        view.audio.sync_viewport(cx);
-                        view.refresh_audio(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                step("audio-zoom-out", IconName::Minus)
-                    .accessibility_label("缩小波形")
-                    .tooltip("缩小波形时间轴")
-                    .disabled(!state.loaded)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.audio
-                            .zoom_steps(-1., 0.5, view.snapshot.audio.duration);
-                        view.audio.sync_viewport(cx);
-                        view.refresh_audio(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(self.zoom_control(state.loaded, cx))
-            .child(
-                step("audio-zoom-in", IconName::Plus)
-                    .accessibility_label("放大波形")
-                    .tooltip("放大波形时间轴")
-                    .disabled(!state.loaded)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.audio.zoom_steps(1., 0.5, view.snapshot.audio.duration);
-                        view.audio.sync_viewport(cx);
-                        view.refresh_audio(cx);
-                        cx.notify();
-                    })),
-            );
-        let playback = div()
-            .h_flex()
-            .max_w_full()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .flex_shrink_0()
-            .child(div().h_flex().gap_1().child(transport).child(mode_seg))
-            .child(gain_controls)
-            .child(zoom_controls)
-            .child(sound);
-        panel = panel
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .flex_shrink_0()
-                    .child(playback)
-                    .child(controls),
-            )
-            .child(karaoke.when(state.karaoke, |row| row));
+        }
+        panel = panel.child(toolbar);
+        if state.karaoke { panel = panel.child(karaoke); }
         panel.into_any_element()
     }
 }

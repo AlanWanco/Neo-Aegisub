@@ -704,11 +704,16 @@ struct GpuiBridge::Impl final : gpui::SocketServer::Handler {
 		out << ']';
 		out << ",\"styles\":[";
 		{
+			auto rgb = [](agi::Color color) {
+				return (color.r << 16) | (color.g << 8) | color.b;
+			};
 			bool first_style = true;
 			for (auto const& style : context->ass->Styles) {
 				if (!first_style) out << ',';
 				first_style = false;
-				out << quote_json(style.name);
+				out << "{\"name\":" << quote_json(style.name)
+				    << ",\"outline\":" << rgb(style.outline)
+				    << ",\"primary\":" << rgb(style.primary) << '}';
 			}
 		}
 		out << ']';

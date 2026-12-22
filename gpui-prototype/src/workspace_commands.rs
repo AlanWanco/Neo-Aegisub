@@ -2,6 +2,11 @@ use super::*;
 
 impl Workspace {
     pub(super) fn invoke(&mut self, mut payload: Value, cx: &mut Context<Self>) {
+        if (payload["op"] == "open" && payload["kind"] == "subtitle")
+            || (payload["op"] == "command" && payload["name"].as_str().is_some_and(|name| name.starts_with("recent/subtitle/")))
+        {
+            return self.request_document_action(DocumentAction::Open(payload), cx);
+        }
         if payload["op"] == "command" {
             if let Some((tool, subtool)) = payload["name"]
                 .as_str()

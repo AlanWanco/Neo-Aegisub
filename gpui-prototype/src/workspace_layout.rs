@@ -448,6 +448,7 @@ impl Render for Workspace {
                             self.audio_panel_height,
                             focus_area == KeyFocus::Audio,
                             line,
+                            window,
                             cx,
                         ))
                         .child(audio_handle);
@@ -843,10 +844,8 @@ impl Render for Workspace {
                                         .px(px(13.))
                                         .py(px(3.))
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.save_document(false, view.notices[0].action, cx);
-                                            if !view.notices.is_empty() {
-                                                view.notices.remove(0);
-                                            }
+                                            let action = view.notices.remove(0).action;
+                                            view.save_document(false, action, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -858,10 +857,8 @@ impl Render for Workspace {
                                         .py(px(3.))
                                         .ghost()
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.save_document(true, view.notices[0].action, cx);
-                                            if !view.notices.is_empty() {
-                                                view.notices.remove(0);
-                                            }
+                                            let action = view.notices.remove(0).action;
+                                            view.save_document(true, action, cx);
                                             cx.notify();
                                         })),
                                 )
@@ -873,10 +870,8 @@ impl Render for Workspace {
                                         .py(px(3.))
                                         .ghost()
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.submit(json!({"op":"notice_discard"}), view.notices[0].action, cx);
-                                            if !view.notices.is_empty() {
-                                                view.notices.remove(0);
-                                            }
+                                            let action = view.notices.remove(0).action;
+                                            view.submit(json!({"op":"notice_discard"}), action, cx);
                                             cx.notify();
                                         })),
                                 )

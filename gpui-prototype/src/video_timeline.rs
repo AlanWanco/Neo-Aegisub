@@ -427,10 +427,6 @@ impl VideoTimeline {
         if on_screen.is_empty() {
             on_screen.push('—');
         }
-        let active = snapshot
-            .lines
-            .iter()
-            .find(|line| line.id == snapshot.active);
         div()
             .id("video-playback-controls")
             .v_flex()
@@ -465,17 +461,7 @@ impl VideoTimeline {
                                 )),
                         ),
                     )
-                    .child(
-                        controls.child(
-                            div().ml_2().text_size(px(crate::workspace_theme::WORKSPACE_DETAIL)).text_color(p.muted).child(
-                                active
-                                    .map(|line| {
-                                        format!("当前句帧 {}–{}", line.start_frame, line.end_frame)
-                                    })
-                                    .unwrap_or_default(),
-                            ),
-                        ),
-                    ),
+                    .child(controls),
             )
     }
 }

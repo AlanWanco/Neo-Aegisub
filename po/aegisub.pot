@@ -1826,8 +1826,12 @@ msgstr ""
 msgid "New subtitles"
 msgstr ""
 
-#: ../src/command/subtitle.cpp:255 ../src/command/subtitle.cpp:256
-#: ../src/command/subtitle.cpp:257 ../src/dialog_progress.cpp:264
+#: ../src/command/subtitle.cpp:225 ../src/command/subtitle.cpp:226
+#: ../src/command/subtitle.cpp:227
+msgid "Close Subtitles"
+msgstr ""
+
+#: ../src/dialog_progress.cpp:264
 #: ../src/dialog_style_manager.cpp:326
 msgid "Close"
 msgstr ""
