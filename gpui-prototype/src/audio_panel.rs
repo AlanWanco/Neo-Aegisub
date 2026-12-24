@@ -2122,6 +2122,16 @@ impl AudioPanel {
                     .font_semibold()
                     .child("音频波形"),
             )
+            .child(crate::page::with_tooltip(
+                crate::page::toggle_chip(cx, "audio-subtitle-text", "显示字幕", state.subtitle_text, false)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        let value = if view.snapshot.audio.subtitle_text { "0" } else { "1" };
+                        view.invoke(json!({"op":"preferences", "action":"apply",
+                            "fields":{"Audio/Display/Draw/Subtitle Text":value}}), cx);
+                    })),
+                "在波形上显示或隐藏字幕的样式、角色和正文",
+            ))
             .child(
                 div()
                     .flex_1()
